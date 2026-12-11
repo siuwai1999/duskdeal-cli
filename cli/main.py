@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from cli import nearby, search, store
+from cli import nearby, search, setup_cmd, store
 from output.json import emit_error
 
 
@@ -18,6 +18,7 @@ def build_parser() -> argparse.ArgumentParser:
     nearby.register(subparsers)
     search.register(subparsers)
     store.register(subparsers)
+    setup_cmd.register(subparsers)
     return parser
 
 

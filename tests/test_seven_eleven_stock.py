@@ -1,0 +1,526 @@
+"""7-ELEVEN adapter tests: direct OPENPOINT exchange flow, no CF Worker.
+
+The live API is exercised through a fake HTTP session that records
+every URL, so tests can prove requests go to
+``lovefood.openpoint.com.tw`` (exchange/refresh + business APIs, plus
+the static GitHub Pages catalog) and never to Friendly-Cat's
+``proxy.friendlycat.app`` worker.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import urllib.parse
+
+import pytest
+
+from adapters.seven_eleven_tw import auth, stock
+
+_ENV_VARS = [
+    "DUSKDEAL_711_MALL_KEY",
+    "DUSKDEAL_711_MID",
+    "DUSKDEAL_711_GID",
+    "DUSKDEAL_711_UNIOPEN_MEMBER_TOKEN",
+    "DUSKDEAL_711_REFRESH_TOKEN",
+    "DUSKDEAL_711_ACCESS_TOKEN",
+    "DUSKDEAL_711_TOKEN_URL",
+    "SEVEN_ELEVEN_ACCESS_TOKEN",
+    "SEVEN_ELEVEN_REFRESH_TOKEN",
+    "UNIOPEN_MEMBER_TOKEN",
+    "MALL_KEY",
+    "MID",
+    "GID",
+]
+
+STATIC_STORES = [
+    {
+        "serial": "254878",
+        "name": "一零一",
+        "phone": "(02)27222342",
+        "addr": "台北市信義區信義路五段7號35樓",
+        "lat": 25.033373,
+        "lng": 121.565077,
+    },
+    {
+        "serial": "999999",
+        "name": "遠方店",
+        "phone": "",
+        "addr": "高雄市",
+        "lat": 22.62,
+        "lng": 120.28,
+    },
+]
+
+
+@pytest.fixture(autouse=True)
+def clean_credentials(monkeypatch, tmp_path):
+    for var in _ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("DUSKDEAL_CREDENTIALS_FILE", raising=False)
+    # Explicitly disable the bundled token broker for unit tests.
+    monkeypatch.setenv("DUSKDEAL_711_TOKEN_URL", "")
+    # Isolate mall.env auto-loading from the developer's real files.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    auth.invalidate_cached_token()
+    yield
+    auth.invalidate_cached_token()
+
+
+def set_credentials(monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_711_MALL_KEY", "test-mall-key")
+    monkeypatch.setenv("DUSKDEAL_711_MID", "member-1")
+    monkeypatch.setenv("DUSKDEAL_711_GID", "group-1")
+
+
+class FakeResponse:
+    def __init__(self, payload, status_code=200):
+        self._payload = payload
+        self.status_code = status_code
+
+    @property
+    def ok(self):
+        return 200 <= self.status_code < 300
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self):
+        return self._payload
+
+
+class FakeHTTP:
+    """Records calls; serves exchange/refresh/business posts and static GETs."""
+
+    def __init__(
+        self,
+        nearby_payload=None,
+        detail_payload=None,
+        detail_statuses=None,
+        refresh_statuses=None,
+    ):
+        self.posts = []  # (url, kwargs)
+        self.gets = []  # (url, kwargs)
+        self.exchange_count = 0
+        self.refresh_count = 0
+        self.broker_count = 0
+        self.broker_status = 200
+        self._nearby_payload = nearby_payload
+        self._detail_payload = detail_payload
+        self._detail_statuses = list(detail_statuses or [])
+        self._refresh_statuses = list(refresh_statuses or [])
+
+    def post(self, url, params=None, json=None, data=None, headers=None, timeout=None):
+        self.posts.append(
+            (url, {"params": params, "json": json, "data": data, "headers": headers})
+        )
+        if "broker.example.com/token" in url:
+            self.broker_count += 1
+            if self.broker_status != 200:
+                return FakeResponse(
+                    {"error": "upstream down"}, status_code=self.broker_status
+                )
+            import time as _time
+
+            return FakeResponse(
+                {
+                    "access_token": f"broker-access-{self.broker_count}",
+                    "expires_at": int(_time.time()) + 600,
+                    "token_type": "Bearer",
+                }
+            )
+        if "auth/exchange" in url:
+            self.exchange_count += 1
+            assert (json or {}).get("UniopenMemberToken")
+            return FakeResponse(
+                {
+                    "isSuccess": True,
+                    "message": "success",
+                    "element": {
+                        "AccessToken": f"access-{self.exchange_count}",
+                        "RefreshToken": f"refresh-{self.exchange_count}",
+                    },
+                }
+            )
+        if "auth/refresh" in url:
+            self.refresh_count += 1
+            assert (json or {}).get("RefreshToken")
+            if self._refresh_statuses:
+                return FakeResponse(
+                    {"isSuccess": False, "message": "refresh expired"},
+                    status_code=self._refresh_statuses.pop(0),
+                )
+            return FakeResponse(
+                {
+                    "isSuccess": True,
+                    "message": "success",
+                    "element": {
+                        "AccessToken": f"access-r{self.refresh_count}",
+                        "RefreshToken": f"refresh-r{self.refresh_count}",
+                    },
+                }
+            )
+        if "GetNearbyStoreList" in url:
+            return FakeResponse(self._nearby_payload)
+        if "GetStoreDetail" in url:
+            if self._detail_statuses:
+                return FakeResponse({}, status_code=self._detail_statuses.pop(0))
+            return FakeResponse(self._detail_payload)
+        raise AssertionError(f"unexpected POST {url}")
+
+    def get(self, url, timeout=None):
+        self.gets.append((url, {"timeout": timeout}))
+        return FakeResponse(STATIC_STORES)
+
+    @property
+    def urls(self):
+        return [url for url, _ in self.posts] + [url for url, _ in self.gets]
+
+    def posts_to(self, fragment):
+        return [kw for url, kw in self.posts if fragment in url]
+
+    def assert_no_cf_worker(self):
+        assert all("proxy.friendlycat.app" not in url for url in self.urls)
+
+
+NEARBY_PAYLOAD = {
+    "isSuccess": True,
+    "element": {
+        "StoreStockItemList": [
+            {
+                "StoreNo": "254878",
+                "StoreName": "一零一",
+                "Distance": 42,
+                "RemainingQty": 3,  # authoritative store total
+                "CategoryStockItems": [
+                    {
+                        "NodeID": 101,
+                        "Name": "飯糰",
+                        "RemainingQty": 2,
+                        "ItemList": [
+                            {"ItemName": "鮭魚飯糰", "RemainingQty": 2},
+                            {"ItemName": "售完品", "RemainingQty": 0},
+                        ],
+                    }
+                ],
+            }
+        ]
+    },
+}
+
+DETAIL_PAYLOAD = {
+    "isSuccess": True,
+    "element": {
+        "StoreStockItem": {
+            "StoreNo": "254878",
+            "StoreName": "一零一",
+            "Distance": 42,
+            "RemainingQty": 3,
+            "CategoryStockItems": NEARBY_PAYLOAD["element"][
+                "StoreStockItemList"
+            ][0]["CategoryStockItems"],
+        }
+    },
+}
+
+
+def test_no_credentials_by_default():
+    # Bundled mall key alone is not enough: per-user MID/GID are required.
+    assert auth.get_mall_key()
+    assert auth.get_credentials() is None
+    assert auth.get_env_member_token() is None
+    assert stock.has_live_credentials() is False
+    with pytest.raises(auth.SevenElevenAuthError):
+        auth.get_access_token(FakeHTTP())
+
+
+def test_mid_v_decrypts_to_expected_payload(monkeypatch):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    monkeypatch.setattr(auth, "_taipei_timestamp", lambda: "2026/12/11 12:00:00")
+    mid_v = auth._generate_mid_v("test-mall-key", "member-1", "group-1")
+
+    encrypted = base64.urlsafe_b64decode(
+        urllib.parse.unquote(mid_v) + "=" * (-len(mid_v) % 4)
+    )
+    key = b"test-mall-key".ljust(32, b"\x00")
+    iv = b"test-mall-key".ljust(12, b"\x00")[:12]
+    payload = json.loads(AESGCM(key).decrypt(iv, encrypted, None))
+
+    assert payload == {
+        "MID_V": "",
+        "TimeStamp": "2026/12/11 12:00:00",
+        "MID": "member-1",
+        "GID": "group-1",
+        "VCode": "",
+    }
+    assert list(payload) == ["MID_V", "TimeStamp", "MID", "GID", "VCode"]
+
+
+def test_access_token_exchanges_and_caches(monkeypatch):
+    set_credentials(monkeypatch)
+    http = FakeHTTP()
+
+    assert auth.get_access_token(http) == "access-1"
+    assert auth.get_access_token(http) == "access-1"  # cached, no re-exchange
+
+    assert http.exchange_count == 1
+    exchange_url = http.posts_to("auth/exchange") and [
+        u for u, _ in http.posts if "auth/exchange" in u
+    ][0]
+    assert exchange_url.startswith(
+        "https://lovefood.openpoint.com.tw/LoveFood/api/v1/auth/exchange"
+    )
+    assert http.posts_to("auth/exchange")[0]["json"]["UniopenMemberToken"]
+    http.assert_no_cf_worker()
+
+
+def test_env_member_token_used_directly(monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_711_UNIOPEN_MEMBER_TOKEN", "captured-mid-v")
+    http = FakeHTTP()
+
+    assert stock.has_live_credentials() is True
+    assert auth.get_access_token(http) == "access-1"
+    assert http.posts_to("auth/exchange")[0]["json"] == {
+        "UniopenMemberToken": "captured-mid-v"
+    }
+
+
+def test_env_member_token_extracted_from_url(monkeypatch):
+    monkeypatch.setenv(
+        "DUSKDEAL_711_UNIOPEN_MEMBER_TOKEN",
+        "https://lovefood.openpoint.com.tw/StoreMerchandiseMap"
+        "?mid_v=abc%2Bdef%2Fghi&appver=5.76.0&gidsource=711app",
+    )
+    assert auth.get_env_member_token() == "abc+def/ghi"
+
+
+def test_env_refresh_token_used_without_exchange(monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_711_REFRESH_TOKEN", "captured-refresh")
+    http = FakeHTTP()
+
+    assert stock.has_live_credentials() is True
+    assert auth.get_access_token(http) == "access-r1"
+    assert auth.get_access_token(http) == "access-r1"  # cached
+    assert http.exchange_count == 0
+    assert http.refresh_count == 1
+    assert http.posts_to("auth/refresh")[0]["json"] == {
+        "RefreshToken": "captured-refresh"
+    }
+
+
+def test_env_refresh_token_expired_raises(monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_711_REFRESH_TOKEN", "stale-refresh")
+    http = FakeHTTP(refresh_statuses=[401])
+
+    with pytest.raises(auth.SevenElevenAuthError, match="refresh expired"):
+        auth.get_access_token(http)
+    assert http.exchange_count == 0
+
+
+def test_refresh_failure_falls_back_to_exchange(monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_711_REFRESH_TOKEN", "stale-refresh")
+    monkeypatch.setenv("DUSKDEAL_711_UNIOPEN_MEMBER_TOKEN", "captured-mid-v")
+    http = FakeHTTP(refresh_statuses=[401])
+
+    assert auth.get_access_token(http) == "access-1"
+    assert http.refresh_count == 1
+    assert http.exchange_count == 1
+
+
+def test_env_access_token_used_directly(monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_711_ACCESS_TOKEN", "captured-access")
+    http = FakeHTTP(detail_payload=DETAIL_PAYLOAD)
+
+    assert stock.has_live_credentials() is True
+    store = stock.store_stock("254878", 25.033, 121.565, session=http)
+
+    assert store["stock_source"] == "live"
+    assert http.exchange_count == 0
+    assert http.refresh_count == 0
+    assert http.posts_to("GetStoreDetail")[0]["headers"]["Authorization"] == (
+        "Bearer captured-access"
+    )
+
+
+def test_env_access_token_expired_jwt_rejected(monkeypatch):
+    def fake_jwt(exp):
+        def enc(obj):
+            raw = json.dumps(obj).encode()
+            return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+        return f"{enc({'alg': 'none'})}.{enc({'exp': exp})}.sig"
+
+    monkeypatch.setenv("DUSKDEAL_711_ACCESS_TOKEN", fake_jwt(exp=1))
+    with pytest.raises(auth.SevenElevenAuthError, match="expired"):
+        auth.get_access_token(FakeHTTP())
+
+
+def test_broker_token_used_without_local_credentials(monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_711_TOKEN_URL", "https://broker.example.com")
+    http = FakeHTTP(nearby_payload=NEARBY_PAYLOAD)
+
+    assert stock.has_live_credentials() is True
+    stores = stock.nearby_stock(25.033, 121.565, session=http)
+
+    assert http.broker_count == 1
+    assert http.exchange_count == 0
+    assert stores[0]["stock_source"] == "live"
+    assert http.posts_to("GetNearbyStoreList")[0]["headers"]["Authorization"] == (
+        "Bearer broker-access-1"
+    )
+    http.assert_no_cf_worker()
+
+
+def test_broker_failure_is_wrapped(monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_711_TOKEN_URL", "https://broker.example.com")
+    http = FakeHTTP()
+    http.broker_status = 502
+
+    with pytest.raises(auth.SevenElevenAuthError, match="token broker"):
+        auth.get_access_token(http)
+
+
+def test_local_credentials_take_precedence_over_broker(monkeypatch):
+    set_credentials(monkeypatch)
+    monkeypatch.setenv("DUSKDEAL_711_TOKEN_URL", "https://broker.example.com")
+    http = FakeHTTP(detail_payload=DETAIL_PAYLOAD)
+
+    store = stock.store_stock("254878", 25.033, 121.565, session=http)
+
+    assert store["stock_source"] == "live"
+    assert http.exchange_count == 1
+    assert http.broker_count == 0
+
+
+def test_nearby_live_normalizes_without_cf_worker(monkeypatch):
+    set_credentials(monkeypatch)
+    http = FakeHTTP(nearby_payload=NEARBY_PAYLOAD)
+
+    stores = stock.nearby_stock(25.033, 121.565, session=http)
+
+    http.assert_no_cf_worker()
+    live_posts = http.posts_to("GetNearbyStoreList")
+    assert live_posts[0]["json"] == {
+        "CurrentLocation": {"Latitude": 25.033, "Longitude": 121.565},
+        "SearchLocation": {"Latitude": 25.033, "Longitude": 121.565},
+    }
+    assert live_posts[0]["params"] == {"token": "access-1"}
+    assert live_posts[0]["headers"]["Authorization"] == "Bearer access-1"
+
+    assert len(stores) == 1
+    store = stores[0]
+    assert store["store_id"] == "254878"
+    assert store["address"] == "台北市信義區信義路五段7號35樓"  # static enrichment
+    assert store["stock_source"] == "live"
+    assert store["total_qty"] == 3  # store RemainingQty, not the category sum
+    assert store["distance_m"] == 42
+    category = store["categories"][0]
+    assert category["code"] == "101"
+    assert category["name"] == "飯糰"
+    products = category["subcategories"][0]["products"]
+    assert products == [{"code": "", "name": "鮭魚飯糰", "qty": 2}]  # qty 0 filtered
+
+
+def test_nearby_category_without_itemlist_is_preserved(monkeypatch):
+    """GetNearbyStoreList summaries have no ItemList; categories must survive."""
+    set_credentials(monkeypatch)
+    payload = {
+        "isSuccess": True,
+        "element": {
+            "StoreStockItemList": [
+                {
+                    "StoreNo": "254878",
+                    "StoreName": "一零一",
+                    "Distance": 10,
+                    "RemainingQty": 7,
+                    "CategoryStockItems": [
+                        {"NodeID": 166, "Name": "三角飯糰", "RemainingQty": 7}
+                    ],
+                }
+            ]
+        },
+    }
+    http = FakeHTTP(nearby_payload=payload)
+
+    stores = stock.nearby_stock(25.033, 121.565, session=http)
+
+    category = stores[0]["categories"][0]
+    assert category["code"] == "166"
+    assert category["name"] == "三角飯糰"
+    assert category["qty"] == 7
+    assert category["subcategories"][0]["products"] == []
+
+
+def test_nearby_without_credentials_uses_static_and_posts_nothing():
+    http = FakeHTTP()
+
+    stores = stock.nearby_stock(25.033, 121.565, session=http)
+
+    assert http.posts == []
+    http.assert_no_cf_worker()
+    assert [s["store_id"] for s in stores] == ["254878"]
+    assert stores[0]["stock_source"] == "static_catalog"
+    assert stores[0]["total_qty"] == 0
+    assert stores[0]["categories"] == []
+
+
+def test_store_without_credentials_does_not_fabricate_stock():
+    """Regression: static fallback must not present the global product
+    catalog as this store's stock."""
+    http = FakeHTTP()
+
+    store = stock.store_stock("254878", 25.033, 121.565, session=http)
+
+    assert http.posts == []
+    assert [url for url, _ in http.gets] == [stock.STATIC_STORES_URL]
+    assert store["name"] == "一零一"
+    assert store["total_qty"] == 0
+    assert store["categories"] == []
+    assert store["stock_source"] == "static_catalog"
+    assert stock.store_stock("000000", 25.033, 121.565, session=http) is None
+
+
+def test_store_live_rejects_mismatched_store_no(monkeypatch):
+    set_credentials(monkeypatch)
+    payload = {
+        "isSuccess": True,
+        "element": {"StoreStockItem": {"StoreNo": "111111", "RemainingQty": 1}},
+    }
+    http = FakeHTTP(detail_payload=payload)
+
+    with pytest.raises(stock.SevenElevenError, match="expected 254878"):
+        stock.store_stock("254878", 25.033, 121.565, session=http)
+
+
+def test_live_401_refreshes_token_once(monkeypatch):
+    set_credentials(monkeypatch)
+    http = FakeHTTP(detail_payload=DETAIL_PAYLOAD, detail_statuses=[401])
+
+    store = stock.store_stock("254878", 25.033, 121.565, session=http)
+
+    assert store["stock_source"] == "live"
+    assert http.exchange_count == 1
+    assert http.refresh_count == 1
+    assert len(http.posts_to("GetStoreDetail")) == 2  # 401 + retry with refreshed token
+    assert http.posts_to("GetStoreDetail")[1]["headers"]["Authorization"] == (
+        "Bearer access-r1"
+    )
+    http.assert_no_cf_worker()
+
+
+def test_live_401_reexchanges_when_refresh_fails(monkeypatch):
+    set_credentials(monkeypatch)
+    http = FakeHTTP(
+        detail_payload=DETAIL_PAYLOAD, detail_statuses=[401], refresh_statuses=[401]
+    )
+
+    store = stock.store_stock("254878", 25.033, 121.565, session=http)
+
+    assert store["stock_source"] == "live"
+    assert http.refresh_count == 1
+    assert http.exchange_count == 2  # initial + forced re-exchange
+    assert len(http.posts_to("GetStoreDetail")) == 2
+    http.assert_no_cf_worker()

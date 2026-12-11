@@ -62,9 +62,11 @@ def _handle_family_mart(args: argparse.Namespace, warnings: list[str]) -> int:
 
 def _handle_seven_eleven(args: argparse.Namespace, warnings: list[str]) -> int:
     """Handle 7-ELEVEN store queries.
-    
-    Note: 7-ELEVEN live API requires browser verification for the
-    Cloudflare Workers proxy token. Falls back to static catalog.
+
+    Calls the OPENPOINT LoveFood API directly (no Cloudflare Worker)
+    when mall credentials are configured; otherwise -- or when the
+    live call fails -- falls back to static catalog store info,
+    which has no stock data.
     """
     # 7-ELEVEN store queries should provide coordinates for accurate results
     if args.lat is None or args.lng is None:
@@ -73,39 +75,51 @@ def _handle_seven_eleven(args: argparse.Namespace, warnings: list[str]) -> int:
         args.lng = 121.565
         warnings.append("7-ELEVEN: using default Taipei coordinates for store lookup")
 
+    live_failed = False
     try:
         store = seven_eleven_stock.store_stock(args.store_id, args.lat, args.lng)
     except seven_eleven_stock.SevenElevenError as exc:
+        live_failed = True
+        # Live API configured but failed: degrade to static store info.
+        import requests
+
+        static_stores = seven_eleven_stock._load_static_stores(requests.Session())
+        static_store = next(
+            (s for s in static_stores if s.get("store_id") == args.store_id),
+            None,
+        )
+        if static_store is None:
+            emit_error("upstream_error", str(exc))
+            return 2
+        warnings.append(
+            f"7-ELEVEN live API failed ({exc}); using static store catalog, no live stock"
+        )
+        store = {
+            **static_store,
+            "chain": "seven-eleven-tw",
+            "store_id": args.store_id,
+            "distance_m": seven_eleven_stock._distance_m(
+                args.lat, args.lng, static_store.get("latitude"), static_store.get("longitude")
+            ),
+            "updated_at": None,
+            "discount_rate": 0.7,
+            "total_qty": 0,
+            "categories": [],
+            "stock_source": "static_catalog",
+        }
+    except Exception as exc:  # pragma: no cover - defensive
         emit_error("upstream_error", str(exc))
         return 2
 
     if store is None:
-        # Try static catalog as fallback
-        import requests
-        static_store = seven_eleven_stock._load_static_stores(requests.Session())
-        store = next(
-            (s for s in static_store if s.get("store_id") == args.store_id),
-            None
-        )
-        
-        if store:
-            warnings.append("7-ELEVEN: live API unavailable; using static catalog data")
-            store = {
-                "chain": "seven-eleven-tw",
-                "store_id": args.store_id,
-                "name": store.get("name"),
-                "address": store.get("address"),
-                "phone": store.get("phone"),
-                "latitude": store.get("latitude"),
-                "longitude": store.get("longitude"),
-                "discount_rate": 0.7,
-                "total_qty": 0,
-                "categories": [],
-            }
-
-    if store is None:
         emit_error("store_not_found", f"no seven-eleven-tw store {args.store_id} found")
         return 1
+
+    if store.get("stock_source") == "static_catalog" and not live_failed:
+        warnings.append(
+            "7-ELEVEN: live API credentials not configured "
+            "(DUSKDEAL_711_MALL_KEY/MID/GID); using static store catalog, no live stock"
+        )
 
     emit({"command": "store", "store": store, "warnings": warnings})
     return 0

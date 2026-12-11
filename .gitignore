@@ -3,3 +3,12 @@ __pycache__/
 .venv/
 dist/
 build/
+Friendly-Cat/
+*.har
+*.apk
+test/*.env
+mall.env
+test/*.xml
+account-debug-*.html
+worker/.dev.vars*
+worker/.wrangler/

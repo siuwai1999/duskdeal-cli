@@ -1,36 +1,68 @@
 """Live i珍食 stock queries for 7-ELEVEN Taiwan.
 
-Upstream: OPENPOINT LoveFood API
+Upstream: OPENPOINT LoveFood API on ``lovefood.openpoint.com.tw``
 (``Search/FrontendStoreItemStock/GetNearbyStoreList`` and
-``GetStoreDetail``). Responses carry item names and remaining
-quantities only; prices come from ``catalog.products``.
+``GetStoreDetail``), called directly with an access token obtained
+via the ``v1/auth/exchange`` (+ ``v1/auth/refresh``) flow in
+:mod:`adapters.seven_eleven_tw.auth`, matching the official LoveFood
+web frontend. This module never calls Friendly-Cat's Cloudflare
+Worker proxy (``proxy.friendlycat.app``).
 
-Note: 7-ELEVEN Taiwan API requires a proxy token obtained through Cloudflare
-Workers with Turnstile browser verification. For CLI usage, we fall back to
-static catalog data when the live API is unavailable.
+When live credentials are not configured (see ``auth.py``), queries
+fall back to the static store catalog published on GitHub Pages.
+That catalog carries store locations only -- it has no per-store
+stock -- so fallback results report empty stock and callers should
+surface a warning saying so.
 """
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
+import math
 
 import requests
 
-# Static catalog fallback paths
-CATALOG_DIR = Path(__file__).parent / "catalog"
+from adapters.seven_eleven_tw import auth
+
+# Direct upstream LoveFood API (no CF Worker in between).
+UPSTREAM_BASE_URL = "https://lovefood.openpoint.com.tw/LoveFood/api"
+NEARBY_STORE_LIST_PATH = "Search/FrontendStoreItemStock/GetNearbyStoreList"
+STORE_DETAIL_PATH = "Search/FrontendStoreItemStock/GetStoreDetail"
+
 DEFAULT_TIMEOUT = 20
+DISCOUNT_RATE = 0.7  # 7-ELEVEN Taiwan near-expiry items are 7折
 
-# Cloudflare Worker proxy (requires Turnstile verification - not available in CLI)
-PROXY_BASE_URL = "https://proxy.friendlycat.app/LoveFood/api"
-
-# Static catalog URLs (no auth required)
+# Static catalog fallback (GitHub Pages, not the CF Worker).
 STATIC_STORES_URL = "https://alan-cheng.github.io/Friendly-Cat/assets/seven_eleven_stores.json"
-STATIC_PRODUCTS_URL = "https://alan-cheng.github.io/Friendly-Cat/assets/seven_eleven_products.json"
+
+# Same browser-like headers the Worker forwards / uses for its token call.
+_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
+    ),
+    "Accept": "application/json",
+    "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+    "Content-Type": "application/json",
+}
 
 
 class SevenElevenError(RuntimeError):
     """The 7-ELEVEN upstream API failed or returned unexpected data."""
+
+
+def has_live_credentials() -> bool:
+    """True when a member token can be exchanged for a live call."""
+    return auth.has_live_credentials()
+
+
+def get_access_token() -> str:
+    """Re-exported for backwards compatibility; see ``auth`` module."""
+    return auth.get_access_token()
+
+
+# ---------------------------------------------------------------------------
+# Public queries
+# ---------------------------------------------------------------------------
 
 
 def nearby_stock(
@@ -40,35 +72,21 @@ def nearby_stock(
     timeout: float = DEFAULT_TIMEOUT,
     session: requests.Session | None = None,
 ) -> list[dict]:
-    """Return nearby stores with their near-expiry stock.
+    """Return nearby stores with their near-expiry stock, nearest first.
 
-    The upstream API only queries by location, so we need to:
-    1. Get store list from static/ live API
-    2. Match stores to coordinates
-    3. Get stock for each nearby store
+    Uses the live LoveFood API when credentials are configured and
+    raises :class:`SevenElevenError` if that call fails; otherwise
+    falls back to the static catalog (stores only, no stock).
     """
     http = session or requests
 
-    # Try to get stores from static catalog (always works)
-    stores = _load_static_stores(http)
-    
+    if has_live_credentials():
+        return _nearby_stock_live(latitude, longitude, http, timeout)
+
+    stores = _load_static_stores(http, timeout=timeout)
     if not stores:
         raise SevenElevenError("Could not load 7-ELEVEN store catalog")
-
-    # Filter stores by proximity to given coordinates
-    nearby = _filter_stores_by_location(stores, latitude, longitude)
-
-    if not nearby:
-        return []
-
-    # Get stock for nearby stores
-    result = []
-    for store in nearby[:10]:  # Limit to 10 nearest stores
-        stock = _get_store_stock(store["store_id"], latitude, longitude, http)
-        if stock:
-            result.append(stock)
-
-    return result
+    return _filter_stores_by_location(stores, latitude, longitude)
 
 
 def store_stock(
@@ -81,59 +99,283 @@ def store_stock(
 ) -> dict | None:
     """Return near-expiry stock for one store by store number.
 
-    The upstream API only queries by coordinates, matching store by ID.
-    Falls back to static store data if live API unavailable.
+    Uses the live LoveFood API when credentials are configured and
+    raises :class:`SevenElevenError` if that call fails; otherwise
+    falls back to static catalog store info (no stock), or ``None``
+    when the store is not in the catalog.
     """
     http = session or requests
 
-    # Get store info from static catalog
-    stores = _load_static_stores(http)
-    
+    if has_live_credentials():
+        return _store_stock_live(store_id, latitude, longitude, http, timeout)
+
+    stores = _load_static_stores(http, timeout=timeout)
     if not stores:
         raise SevenElevenError("Could not load 7-ELEVEN store catalog")
 
-    # Find the store by ID
     store = next((s for s in stores if s["store_id"] == store_id), None)
-    
     if not store:
         return None
 
-    stock = _get_stock_from_static_catalog(store_id, http)
-    
-    if stock is None:
-        # Try live API (requires proxy token)
-        stock = _get_store_stock(store_id, latitude, longitude, http)
-    
-    if stock is None:
-        return None
-
-    # Merge store info with stock
     return {
+        **store,
         "chain": "seven-eleven-tw",
         "store_id": store_id,
-        "name": store.get("name"),
-        "address": store.get("address"),
-        "phone": store.get("phone"),
-        "latitude": store.get("latitude"),
-        "longitude": store.get("longitude"),
-        "distance_m": store.get("distance_m"),
-        "updated_at": store.get("updated_at"),
-        "discount_rate": 0.7,  # 7-ELEVEN Taiwan uses 7折
-        "total_qty": sum(
-            cat.get("qty", 0) 
-            for cat in stock.get("categories", [])
+        "distance_m": _distance_m(
+            latitude, longitude, store.get("latitude"), store.get("longitude")
         ),
-        "categories": stock.get("categories", []),
+        "updated_at": None,
+        "discount_rate": DISCOUNT_RATE,
+        "total_qty": 0,
+        "categories": [],
+        "stock_source": "static_catalog",
     }
 
 
-def _load_static_stores(http: requests.Session) -> list[dict]:
-    """Load store data from static GitHub Pages catalog."""
+# ---------------------------------------------------------------------------
+# Live upstream calls (direct, no CF Worker)
+# ---------------------------------------------------------------------------
+
+
+def _post_live(path: str, body: dict, http, timeout: float) -> dict:
+    """POST to the LoveFood API with a Bearer token.
+
+    On 401 the token is renewed once via ``v1/auth/refresh``; if that
+    fails, a fresh exchange is performed and the call retried once
+    more. This mirrors the official web frontend's interceptor.
+    """
     try:
-        response = http.get(STATIC_STORES_URL, timeout=DEFAULT_TIMEOUT)
+        token = auth.get_access_token(http, timeout=timeout)
+    except auth.SevenElevenAuthError as exc:
+        raise SevenElevenError(str(exc)) from exc
+
+    def do_post(access_token: str):
+        try:
+            return http.post(
+                f"{UPSTREAM_BASE_URL}/{path}",
+                params={"token": access_token},
+                json=body,
+                headers={**_HEADERS, "Authorization": f"Bearer {access_token}"},
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            raise SevenElevenError(
+                f"7-ELEVEN stock query failed: {exc}"
+            ) from exc
+
+    response = do_post(token)
+
+    if response.status_code == 401:
+        try:
+            token = auth.refresh_access_token(http, timeout=timeout)
+        except auth.SevenElevenAuthError:
+            try:
+                token = auth.get_access_token(
+                    http, timeout=timeout, force_refresh=True
+                )
+            except auth.SevenElevenAuthError as exc:
+                raise SevenElevenError(str(exc)) from exc
+        response = do_post(token)
+
+    if response.status_code == 401:
+        raise SevenElevenError("7-ELEVEN stock query failed (401 after token refresh)")
+
+    if not response.ok:
+        raise SevenElevenError(
+            f"7-ELEVEN stock query failed ({response.status_code})"
+        )
+
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise SevenElevenError(
+            "7-ELEVEN stock response was not valid JSON"
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise SevenElevenError("7-ELEVEN stock response was not an object")
+    if payload.get("isSuccess") is False:
+        raise SevenElevenError(
+            str(payload.get("message") or "7-ELEVEN stock query was rejected")
+        )
+    return payload
+
+
+def _nearby_stock_live(latitude, longitude, http, timeout) -> list[dict]:
+    location = {"Latitude": latitude, "Longitude": longitude}
+    payload = _post_live(
+        NEARBY_STORE_LIST_PATH,
+        {"CurrentLocation": location, "SearchLocation": location},
+        http,
+        timeout,
+    )
+    element = payload.get("element") or {}
+    items = element.get("StoreStockItemList") if isinstance(element, dict) else None
+    if not isinstance(items, list):
+        raise SevenElevenError(
+            "7-ELEVEN nearby response did not contain StoreStockItemList"
+        )
+
+    static_by_id = _static_stores_by_id(http, timeout)
+    stores = [
+        _normalize_live_store(item, static_by_id, latitude, longitude)
+        for item in items
+        if isinstance(item, dict)
+    ]
+    stores.sort(
+        key=lambda s: s["distance_m"] if s["distance_m"] is not None else float("inf")
+    )
+    return stores
+
+
+def _store_stock_live(store_id, latitude, longitude, http, timeout) -> dict:
+    payload = _post_live(
+        STORE_DETAIL_PATH,
+        {
+            "StoreNo": store_id,
+            "CurrentLocation": {"Latitude": latitude, "Longitude": longitude},
+        },
+        http,
+        timeout,
+    )
+    element = payload.get("element") or {}
+    item = element.get("StoreStockItem") if isinstance(element, dict) else None
+    if not isinstance(item, dict):
+        raise SevenElevenError(
+            "7-ELEVEN store detail response did not contain StoreStockItem"
+        )
+
+    static_by_id = _static_stores_by_id(http, timeout)
+    store = _normalize_live_store(item, static_by_id, latitude, longitude)
+    # GetStoreDetail must be for the store that was asked about.
+    if store["store_id"] != store_id:
+        raise SevenElevenError(
+            f"7-ELEVEN store detail returned store {store['store_id']}, expected {store_id}"
+        )
+    return store
+
+
+def _normalize_live_store(item: dict, static_by_id: dict, latitude, longitude) -> dict:
+    """Normalize a LoveFood StoreStockItem to the CLI store schema.
+
+    The store-level ``RemainingQty`` is authoritative for ``total_qty``
+    (category/item counts are not summed into it), matching how
+    Friendly-Cat's frontend reads these responses.
+    """
+    store_id = str(item.get("StoreNo") or "")
+    static = static_by_id.get(store_id, {})
+    categories = _normalize_live_categories(item.get("CategoryStockItems"))
+
+    distance_m = _as_number(item.get("Distance"))
+    if distance_m is None:
+        distance_m = _distance_m(
+            latitude,
+            longitude,
+            static.get("latitude"),
+            static.get("longitude"),
+        )
+
+    total_qty = _as_number(item.get("RemainingQty"))
+    if total_qty is None:
+        total_qty = sum(cat["qty"] for cat in categories)
+
+    return {
+        "chain": "seven-eleven-tw",
+        "store_id": store_id,
+        "name": item.get("StoreName") or static.get("name"),
+        "address": static.get("address"),
+        "phone": static.get("phone"),
+        "latitude": static.get("latitude"),
+        "longitude": static.get("longitude"),
+        "distance_m": distance_m,
+        "updated_at": None,
+        "discount_rate": DISCOUNT_RATE,
+        "total_qty": int(total_qty),
+        "categories": categories,
+        "stock_source": "live",
+    }
+
+
+def _normalize_live_categories(raw_categories) -> list[dict]:
+    if not isinstance(raw_categories, list):
+        return []
+
+    categories = []
+    for raw_category in raw_categories:
+        if not isinstance(raw_category, dict):
+            continue
+        code = str(raw_category.get("NodeID") or "")
+        name = raw_category.get("Name") or ""
+
+        products = []
+        for raw_product in raw_category.get("ItemList") or []:
+            if not isinstance(raw_product, dict):
+                continue
+            qty = _as_number(raw_product.get("RemainingQty"))
+            if qty is None or qty <= 0:
+                continue
+            products.append(
+                {
+                    "code": str(raw_product.get("ItemCode") or raw_product.get("code") or ""),
+                    "name": raw_product.get("ItemName") or "",
+                    "qty": int(qty),
+                }
+            )
+        # GetNearbyStoreList categories carry no ItemList (summary only:
+        # NodeID/Name/RemainingQty); keep them with empty products rather
+        # than dropping the category entirely. GetStoreDetail populates
+        # ItemList with the actual products.
+        category_qty = _as_number(raw_category.get("RemainingQty"))
+        if category_qty is None:
+            category_qty = sum(p["qty"] for p in products)
+
+        categories.append(
+            {
+                "code": code,
+                "name": name,
+                "qty": int(category_qty),
+                "subcategories": [
+                    {
+                        "code": code,
+                        "name": name,
+                        "qty": int(category_qty),
+                        "products": products,
+                    }
+                ],
+            }
+        )
+    return categories
+
+
+def _as_number(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+# ---------------------------------------------------------------------------
+# Static catalog fallback / enrichment (GitHub Pages, not the CF Worker)
+# ---------------------------------------------------------------------------
+
+
+def _static_stores_by_id(http, timeout: float) -> dict[str, dict]:
+    """Best-effort store directory lookup for address/coordinates."""
+    try:
+        stores = _load_static_stores(http, timeout=timeout)
+    except Exception:
+        return {}
+    return {s["store_id"]: s for s in stores if s.get("store_id")}
+
+
+def _load_static_stores(http, timeout: float = DEFAULT_TIMEOUT) -> list[dict]:
+    """Load store data from the static GitHub Pages catalog."""
+    try:
+        response = http.get(STATIC_STORES_URL, timeout=timeout)
         response.raise_for_status()
         data = response.json()
-        
+
         if isinstance(data, list):
             return _normalize_static_stores(data)
         elif isinstance(data, dict) and "stores" in data:
@@ -145,39 +387,52 @@ def _load_static_stores(http: requests.Session) -> list[dict]:
 
 def _normalize_static_stores(stores: list[dict]) -> list[dict]:
     """Normalize static store data to match our schema.
-    
+
     Handles multiple source formats:
     - 7-ELEVEN: serial, name, addr, lat, lng
     - FamilyMart: store_id, name, address, latitude, longitude
     """
     result = []
     for store in stores:
-        # Handle 7-ELEVEN format (serial, lat, lng, addr)
-        # Handle FamilyMart format (store_id, latitude, longitude, address)
         store_id = (
-            store.get("store_id") or 
-            store.get("storeNo") or 
-            store.get("storeId") or
-            store.get("serial")
+            store.get("store_id")
+            or store.get("storeNo")
+            or store.get("storeId")
+            or store.get("serial")
         )
-        name = store.get("name") or store.get("storeName")
-        address = store.get("address") or store.get("addr")
-        phone = store.get("phone")
-        latitude = store.get("latitude") or store.get("lat")
-        longitude = store.get("longitude") or store.get("lng")
-        region = store.get("region")
-        
-        result.append({
-            "chain": "seven-eleven-tw",
-            "store_id": store_id,
-            "name": name,
-            "address": address,
-            "phone": phone,
-            "latitude": latitude,
-            "longitude": longitude,
-            "region": region,
-        })
+        result.append(
+            {
+                "chain": "seven-eleven-tw",
+                "store_id": str(store_id) if store_id is not None else None,
+                "name": store.get("name") or store.get("storeName"),
+                "address": store.get("address") or store.get("addr"),
+                "phone": store.get("phone"),
+                "latitude": store.get("latitude") or store.get("lat"),
+                "longitude": store.get("longitude") or store.get("lng"),
+                "region": store.get("region"),
+            }
+        )
     return result
+
+
+def _distance_m(lat, lng, store_lat, store_lng) -> float | None:
+    if store_lat is None or store_lng is None:
+        return None
+    try:
+        lat1, lon1 = float(lat), float(lng)
+        lat2, lon2 = float(store_lat), float(store_lng)
+    except (TypeError, ValueError):
+        return None
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(lat1))
+        * math.cos(math.radians(lat2))
+        * math.sin(dlon / 2) ** 2
+    )
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    return round(6371 * c * 1000, 1)
 
 
 def _filter_stores_by_location(
@@ -187,140 +442,19 @@ def _filter_stores_by_location(
     max_distance_km: float = 5.0,
 ) -> list[dict]:
     """Filter stores within max_distance_km from given location."""
-    from math import radians, sin, cos, sqrt, atan2
-
-    # Haversine formula
-    def distance(lat1, lon1, lat2, lon2):
-        R = 6371  # Earth's radius in km
-        dlat = radians(lat2 - lat1)
-        dlon = radians(lon2 - lon1)
-        a = sin(dlat/2)**2 + cos(radians(lat1)) * cos(radians(lat2)) * sin(dlon/2)**2
-        c = 2 * atan2(sqrt(a), sqrt(1-a))
-        return R * c
-
     result = []
     for store in stores:
-        store_lat = store.get("latitude")
-        store_lng = store.get("longitude")
-        if store_lat is not None and store_lng is not None:
-            dist = distance(lat, lng, store_lat, store_lng)
-            store["distance_m"] = round(dist * 1000, 1)
-            if dist <= max_distance_km:
-                # Add default fields for static stores
-                store.setdefault("discount_rate", 0.7)
-                store.setdefault("total_qty", 0)
-                store.setdefault("categories", [])
-                store.setdefault("updated_at", None)
-                result.append(store)
-    
+        dist_m = _distance_m(lat, lng, store.get("latitude"), store.get("longitude"))
+        if dist_m is None:
+            continue
+        store["distance_m"] = dist_m
+        if dist_m <= max_distance_km * 1000:
+            store["discount_rate"] = DISCOUNT_RATE
+            store["total_qty"] = 0
+            store["categories"] = []
+            store["updated_at"] = None
+            store["stock_source"] = "static_catalog"
+            result.append(store)
+
     result.sort(key=lambda s: s.get("distance_m", float("inf")))
     return result
-
-
-def _get_store_stock(
-    store_id: str,
-    latitude: float,
-    longitude: float,
-    http: requests.Session,
-) -> dict | None:
-    """Get stock for a specific store from live API (requires proxy token)."""
-    try:
-        # This endpoint requires a valid proxy token
-        # Without Turnstile verification, this will typically fail with 401
-        response = http.post(
-            f"{PROXY_BASE_URL}/Search/FrontendStoreItemStock/GetStoreDetail",
-            json={
-                "storeNo": store_id,
-                "CurrentLocation": {
-                    "Latitude": latitude,
-                    "Longitude": longitude,
-                }
-            },
-            headers=_HEADERS,
-            timeout=DEFAULT_TIMEOUT,
-        )
-        
-        if response.status_code == 401:
-            return None  # Proxy token required
-            
-        response.raise_for_status()
-        return response.json()
-    except requests.RequestException:
-        return None
-
-
-def _get_stock_from_static_catalog(
-    store_id: str,
-    http: requests.Session,
-) -> dict | None:
-    """Get stock data from static products catalog (limited info)."""
-    try:
-        response = http.get(STATIC_PRODUCTS_URL, timeout=DEFAULT_TIMEOUT)
-        response.raise_for_status()
-        data = response.json()
-        
-        # Static catalog may have store-specific data or all products
-        # For simplicity, return empty categories structure
-        if isinstance(data, list):
-            # List of products - group into categories
-            categories = _group_products_into_categories(data)
-            return {"categories": categories}
-        elif isinstance(data, dict):
-            return data
-        return None
-    except (requests.RequestException, ValueError):
-        return None
-
-
-def _group_products_into_categories(products: list[dict]) -> list[dict]:
-    """Group products into categories for static catalog."""
-    # Simplified categorization - just one category for all
-    if not products:
-        return []
-    
-    category_qty = sum(p.get("count", 1) for p in products)
-    
-    return [{
-        "code": "A",
-        "name": "即期商品",
-        "qty": category_qty,
-        "subcategories": [{
-            "code": "001",
-            "name": "所有商品",
-            "qty": len(products),
-            "products": [
-                {
-                    "code": p.get("id", p.get("productId", "unknown")),
-                    "name": p.get("name") or p.get("productName", ""),
-                    "qty": p.get("count", 1),
-                }
-                for p in products[:20]  # Limit for readability
-            ]
-        }]
-    }]
-
-
-def get_access_token() -> str:
-    """Return a valid LoveFood access token, refreshing it if needed.
-    
-    NOTE: This requires a valid Cloudflare Worker proxy with Turnstile
-    browser verification, which is not available in a pure CLI context.
-    
-    For production use, deploy your own Cloudflare Worker proxy following
-    the pattern from Friendly-Cat's workers/711-proxy implementation.
-    """
-    raise NotImplementedError(
-        "7-ELEVEN auth requires Cloudflare Worker proxy with Turnstile verification. "
-        "See workers/711-proxy implementation in Friendly-Cat for reference."
-    )
-
-
-# HTTP headers matching browser requests
-_HEADERS = {
-    "Accept": "application/json, text/plain, */*",
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Content-Type": "application/json",
-}

@@ -1,0 +1,25 @@
+name = "duskdeal-token-broker"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# Native Workers rate limiting (per Cloudflare location, approximate):
+# 60 token mints per IP per 60s. namespace_id must be unique within
+# the account — change it if other workers share counters.
+[[ratelimits]]
+name = "TOKEN_LIMITER"
+namespace_id = "1001"
+
+[ratelimits.simple]
+limit = 60
+period = 60
+
+# Secrets (set with `wrangler secret put` from your local mall.env;
+# never commit them):
+#   MALL_KEY, MID, GID
+#
+# After deploying, add a Cloudflare dashboard rate-limiting rule for
+# POST /token (e.g. 60 requests/minute/IP) — the in-worker limiter is
+# only best-effort per isolate. Then set _DEFAULT_TOKEN_BROKER_URL in
+# adapters/seven_eleven_tw/auth.py to the deployed *workers.dev (or
+# custom) URL and release a new CLI version; end users then need no
+# credentials of their own.

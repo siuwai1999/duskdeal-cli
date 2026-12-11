@@ -65,51 +65,42 @@ def _get_family_mart_stores(args) -> tuple[list[dict], list[str]]:
 
 def _get_seven_eleven_stores(args) -> tuple[list[dict], list[str]]:
     """Get 7-ELEVEN nearby stores with stock info.
-    
-    Uses static catalog when live API is unavailable (requires browser
-    verification for Cloudflare Workers proxy token).
+
+    Calls the OPENPOINT LoveFood API directly (no Cloudflare Worker)
+    when mall credentials are configured; otherwise -- or when the
+    live call fails -- falls back to the static store catalog, which
+    has locations but no stock.
     """
-    warnings = []
-    
+    if not seven_eleven_stock.has_live_credentials():
+        try:
+            stores = seven_eleven_stock.nearby_stock(args.lat, args.lng)
+        except seven_eleven_stock.SevenElevenError as exc:
+            emit_error("upstream_error", str(exc))
+            return [], [f"7-ELEVEN error: {exc}"]
+        return stores, [
+            "7-ELEVEN: live API credentials not configured "
+            "(DUSKDEAL_711_MALL_KEY/MID/GID); using static store catalog, no live stock"
+        ]
+
     try:
-        # Try to get stores from static catalog
-        stores = seven_eleven_stock.nearby_stock(args.lat, args.lng)
-        
-        if stores:
-            return stores, warnings
-        
-        # If no results from live API, try static catalog
-        warnings.append("7-ELEVEN live API unavailable; using static catalog")
+        return seven_eleven_stock.nearby_stock(args.lat, args.lng), []
+    except seven_eleven_stock.SevenElevenError as exc:
+        warnings = [
+            f"7-ELEVEN live API failed ({exc}); using static store catalog, no live stock"
+        ]
+    except Exception as exc:  # pragma: no cover - defensive
+        warnings = [
+            f"7-ELEVEN live API failed ({exc}); using static store catalog, no live stock"
+        ]
+
+    try:
         import requests
-        
+
         static_stores = seven_eleven_stock._load_static_stores(requests.Session())
         nearby = seven_eleven_stock._filter_stores_by_location(
             static_stores, args.lat, args.lng
         )
-        
-        # Add empty stock for static stores
-        for store in nearby:
-            store["total_qty"] = 0
-            store["categories"] = []
-            store["discount_rate"] = 0.7
-            store["updated_at"] = None
-        
         return nearby, warnings
-        
-    except Exception as exc:
-        # Last resort: try static catalog directly
-        warnings.append(f"7-ELEVEN nearby failed: {exc}; using static catalog")
-        
-        import requests
-        static_stores = seven_eleven_stock._load_static_stores(requests.Session())
-        nearby = seven_eleven_stock._filter_stores_by_location(
-            static_stores, args.lat, args.lng
-        )
-        
-        for store in nearby:
-            store["total_qty"] = 0
-            store["categories"] = []
-            store["discount_rate"] = 0.7
-            store["updated_at"] = None
-        
-        return nearby, warnings
+    except Exception as fallback_exc:  # pragma: no cover - defensive
+        emit_error("upstream_error", str(fallback_exc))
+        return [], warnings
