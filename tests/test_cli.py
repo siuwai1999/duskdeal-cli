@@ -10,6 +10,12 @@ def test_parser_has_subcommands():
     assert args.chain == "all"
 
 
-def test_unimplemented_command_reports_json_error(capsys):
-    assert main(["search", "鹽埕"]) == 1
-    assert "not_implemented" in capsys.readouterr().err
+def test_search_command_works(capsys):
+    """Search command is now implemented - returns empty result for unknown keyword."""
+    assert main(["search", "鹽埕"]) == 0
+    # Should return valid JSON now instead of error
+    import json
+    stdout = capsys.readouterr().out
+    data = json.loads(stdout)
+    assert data["command"] == "search"
+    assert isinstance(data["stores"], list)
