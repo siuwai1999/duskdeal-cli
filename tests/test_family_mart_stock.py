@@ -1,0 +1,87 @@
+"""Tests for the FamilyMart adapter, using a fake HTTP session."""
+
+import pytest
+
+from adapters.family_mart_tw.stock import FamilyMartError, nearby_stock, store_stock
+
+PAYLOAD = {
+    "code": 1,
+    "data": [
+        {
+            "oldPKey": "007122",
+            "name": "全家高雄大仁店",
+            "tel": "07-5316187",
+            "longitude": 120.28531,
+            "latitude": 22.625015,
+            "distance": 70.2,
+            "address": "高雄市鹽埕區大仁路５９號",
+            "updateDate": "2026-12-11T12:40:02+08:00",
+            "info": [
+                {
+                    "code": "A",
+                    "name": "飯糰手卷",
+                    "qty": 8,
+                    "categories": [
+                        {
+                            "code": "063",
+                            "name": "飯糰二配",
+                            "qty": 8,
+                            "products": [
+                                {"code": "0632002", "name": "二配鮪魚飯糰", "qty": 3},
+                                {"code": "0000000", "name": "已售完飯糰", "qty": 0},
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    ],
+}
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._payload
+
+
+class FakeSession:
+    def __init__(self, payload):
+        self.payload = payload
+        self.calls = []
+
+    def post(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return FakeResponse(self.payload)
+
+
+def test_nearby_stock_normalizes_and_filters_zero_qty():
+    session = FakeSession(PAYLOAD)
+    stores = nearby_stock(22.62477, 120.28468, session=session)
+
+    assert session.calls[0][1]["json"]["ProjectCode"] == "202106302"
+    assert len(stores) == 1
+    store = stores[0]
+    assert store["chain"] == "family-mart-tw"
+    assert store["store_id"] == "007122"
+    assert store["distance_m"] == 70.2
+    assert store["discount_rate"] == 0.7
+    assert store["total_qty"] == 3
+    products = store["categories"][0]["subcategories"][0]["products"]
+    assert products == [{"code": "0632002", "name": "二配鮪魚飯糰", "qty": 3}]
+
+
+def test_store_stock_matches_by_id():
+    session = FakeSession(PAYLOAD)
+    assert store_stock("007122", 22.62477, 120.28468, session=session)["name"] == "全家高雄大仁店"
+    assert store_stock("999999", 22.62477, 120.28468, session=session) is None
+
+
+def test_unexpected_payload_raises():
+    with pytest.raises(FamilyMartError):
+        nearby_stock(22.62477, 120.28468, session=FakeSession({"code": 0, "data": None}))
