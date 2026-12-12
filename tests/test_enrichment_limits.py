@@ -251,12 +251,125 @@ def test_family_store_catalog_hit_with_no_stock_returns_zero_store(monkeypatch):
     assert session.get_calls == []  # no products to price-enrich
 
 
+def test_family_store_oldpkey_mapping_learned_then_zero_when_sold_out(monkeypatch):
+    """Daily-job scenario: query by oldPKey while stocked (mapping is
+    learned from the directory by name), then query again sold out —
+    must return the zero-stock store, not None."""
+    from adapters.family_mart_tw import stock as family_stock
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "search_stores",
+        lambda keyword, session=None: [{
+            "store_id": "022915", "name": "全家第一店",
+            "address": "高雄市鹽埕區大仁路59號",
+            "latitude": 22.625015, "longitude": 120.285308,
+            "chain": "family-mart-tw",
+        }],
+    )
+    stocked = store_stock("007122", 22.62477, 120.28468, session=FakeSession())
+    assert stocked["store_id"] == "007122"
+    assert stocked["total_qty"] == 1
+
+    sold_out_payload = {"code": 1, "data": [TWO_STORES["data"][1]]}  # only 第二店
+    store = store_stock(
+        "007122", 22.62477, 120.28468, session=FakeSession(sold_out_payload)
+    )
+    assert store is not None
+    assert store["store_id"] == "022915"  # directory id from learned mapping
+    assert store["name"] == "全家第一店"
+    assert store["total_qty"] == 0
+    assert store["stock_source"] == "live"
+    assert store["categories"] == []
+
+
+def test_family_search_learns_oldpkey_mapping_for_later_zero_store(monkeypatch):
+    """Search merging a stocked hit records oldPKey->pkeynew; a later
+    sold-out store query by oldPKey returns zero instead of None."""
+    from adapters.family_mart_tw import stock as family_stock
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "search_stores",
+        lambda keyword, session=None: [
+            {"store_id": "022915", "name": "全家第一店", "address": "高雄市",
+             "latitude": 22.625015, "longitude": 120.285308, "chain": "family-mart-tw"},
+        ],
+    )
+    hits = family_stock.search_stores(
+        "第一", 22.62477, 120.28468, session=FakeSession()
+    )
+    assert hits[0]["store_id"] == "007122"  # merged stock id
+
+    sold_out_payload = {"code": 1, "data": [TWO_STORES["data"][1]]}
+    store = store_stock(
+        "007122", 22.62477, 120.28468, session=FakeSession(sold_out_payload)
+    )
+    assert store is not None
+    assert store["total_qty"] == 0
+    assert store["store_id"] == "022915"
+
+
+def test_family_store_oldpkey_resolved_via_specific_query(monkeypatch):
+    """Never-learned oldPKey, sold out: the specific OldPKeys query
+    supplies store identity, the directory resolves pkeynew+coords,
+    and the nearby-all stock query at those coords decides zero."""
+    from adapters.family_mart_tw import stock as family_stock
+
+    class SpecificSession(FakeSession):
+        def post(self, url, **kwargs):
+            body = (kwargs.get("json") or {})
+            if body.get("OldPKeys"):
+                return super().post(url, **kwargs)  # TWO_STORES incl. 007122 row identity
+            sold_out = {"code": 1, "data": [TWO_STORES["data"][1]]}
+            return FakeSession(sold_out).post(url, **kwargs)
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "search_stores",
+        lambda keyword, session=None: [{
+            "store_id": "022915", "name": "全家第一店",
+            "address": "高雄市鹽埕區大仁路59號",
+            "latitude": 22.625015, "longitude": 120.285308,
+            "chain": "family-mart-tw",
+        }],
+    )
+    store = store_stock(
+        "007122", 22.62477, 120.28468, session=SpecificSession()
+    )
+    assert store is not None
+    assert store["store_id"] == "022915"
+    assert store["name"] == "全家第一店"
+    assert store["total_qty"] == 0
+    assert store["stock_source"] == "live"
+
+
+def test_family_store_oldpkey_without_mapping_still_not_found():
+    """No learned mapping and not in nearby stock: honest not_found."""
+    sold_out_payload = {"code": 1, "data": [TWO_STORES["data"][1]]}
+    assert store_stock(
+        "007122", 22.62477, 120.28468, session=FakeSession(sold_out_payload)
+    ) is None
+
+
 def test_family_enrichment_uses_short_timeout():
     session = FakeSession(fail_gets=True)
     stores = nearby_stock(22.62477, 120.28468, session=session)
     assert stores  # enrichment failure never fails the stock query
     assert session.timeouts
     assert all(t is not None and t <= 5 for t in session.timeouts)
+
+
+def test_family_nearby_excludes_zero_stock_before_limit():
+    """Nearby lists only stocked stores (both chains aligned): a
+    zero-stock store must not consume a --limit slot."""
+    zero_store = {
+        "oldPKey": "000001", "name": "全家零店", "address": "高雄市",
+        "longitude": 120.28531, "latitude": 22.625015, "distance": 10.0,
+        "updateDate": "2026-12-11T12:40:02+08:00", "info": [],
+    }
+    payload = {"code": 1, "data": [zero_store, TWO_STORES["data"][0]]}
+    stores = nearby_stock(
+        22.62477, 120.28468, session=FakeSession(payload), limit=1, enrich=False
+    )
+    assert [s["store_id"] for s in stores] == ["007122"]
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +393,41 @@ def _seven_nearby_setup(monkeypatch):
         }]}},
     )
     return seven_stock
+
+
+def test_seven_nearby_excludes_zero_stock_before_limit(monkeypatch):
+    """7-ELEVEN nearby must not let zero-stock stores consume limit
+    slots (FamilyMart upstream already omits them); the search
+    summary path stays unfiltered so zero hits merge as total 0."""
+    seven_stock = _seven_nearby_setup(monkeypatch)
+
+    def item(store_no, name, dist, qty):
+        return {
+            "StoreNo": store_no, "StoreName": name, "Distance": dist,
+            "RemainingQty": qty,
+            "CategoryStockItems": [{
+                "NodeID": 101, "Name": "飯糰", "RemainingQty": qty,
+                "ItemList": [{"ItemName": "鮭魚飯糰", "RemainingQty": qty}]
+                if qty else [],
+            }],
+        }
+
+    monkeypatch.setattr(
+        seven_stock, "_post_live",
+        lambda *a, **kw: {"element": {"StoreStockItemList": [
+            item("111111", "零店", 10, 0),
+            item("222222", "有貨店", 20, 2),
+        ]}},
+    )
+    stores = seven_stock.nearby_stock(
+        25.033, 121.565, session=object(), limit=1, enrich=False
+    )
+    assert [s["store_id"] for s in stores] == ["222222"]
+
+    summaries = seven_stock._nearby_stock_live(
+        25.033, 121.565, object(), 20, enrich=False
+    )
+    assert [s["store_id"] for s in summaries] == ["111111", "222222"]
 
 
 def test_seven_nearby_enrich_false_skips_address_and_price(monkeypatch):

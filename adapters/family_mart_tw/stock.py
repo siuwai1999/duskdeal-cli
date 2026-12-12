@@ -20,6 +20,7 @@ import threading
 
 import requests
 
+from adapters import cache as disk_cache
 from adapters.base import AdapterError, SearchResults, normalize_name
 from adapters.family_mart_tw import catalog as family_catalog
 from adapters.http_client import http_client
@@ -32,6 +33,14 @@ DISPLAY_NAME = "FamilyMart"
 # requires --lat/--lng near the store (see adapters.base.Adapter).
 REQUIRES_COORDINATES = True
 DISCOUNT_RATE = 0.7  # 友善食光 (released from 17:00): any near-expiry item returned is 7折
+
+# oldPKey <-> directory (pkeynew) identity mappings learned while a
+# store has stock.  The directory carries no oldPKey and the stock
+# list omits zero-stock stores, so a sold-out store queried by bare
+# oldPKey can only be resolved through a mapping recorded earlier
+# (e.g. by a previous search/store query while it had stock).
+_ID_MAP_NAMESPACE = "family-id-map"
+_ID_MAP_TTL = 30 * 24 * 3600.0
 
 # Online catalog/price sources live in adapters.family_mart_tw.catalog.
 
@@ -58,6 +67,8 @@ def nearby_stock(
     session: requests.Session | None = None,
     limit: int | None = None,
     enrich: bool = True,
+    old_pkeys: list[str] | None = None,
+    include_zero: bool = False,
 ) -> list[dict]:
     """Return nearby stores with their near-expiry stock, nearest first.
 
@@ -65,6 +76,9 @@ def nearby_stock(
     so discarded stores cost no extra lookups.  ``enrich=False``
     skips price lookups entirely (summaries for callers that merge
     across chains and enrich only the final selection).
+    ``old_pkeys`` restricts the upstream query to specific stores;
+    ``include_zero`` keeps zero-stock rows (default filters them,
+    matching the other chain's nearby semantics).
     """
     http = http_client(session)
     try:
@@ -72,7 +86,7 @@ def nearby_stock(
             API_URL,
             json={
                 "ProjectCode": PROJECT_CODE,
-                "OldPKeys": [],
+                "OldPKeys": list(old_pkeys or []),
                 "PostInfo": "",
                 "Latitude": latitude,
                 "Longitude": longitude,
@@ -92,6 +106,11 @@ def nearby_stock(
 
     stores = [_normalize_store(store) for store in payload["data"]]
     stores.sort(key=lambda store: store["distance_m"] if store["distance_m"] is not None else float("inf"))
+    # Nearby lists only stores with discounted stock (the 7-ELEVEN
+    # adapter filters the same way): zero-stock stores must not
+    # consume --limit slots.  Use store/search to check one store.
+    if not include_zero:
+        stores = [store for store in stores if (store.get("total_qty") or 0) > 0]
     if limit is not None:
         stores = stores[:limit]
 
@@ -129,6 +148,92 @@ def enrich_stores(
         pass
 
 
+def _remember_id_mapping(old_key, catalog_entry) -> None:
+    """Persist oldPKey -> directory-entry snapshot (fail-soft)."""
+    if not old_key or not catalog_entry or not catalog_entry.get("store_id"):
+        return
+    payload = {
+        field: catalog_entry.get(field)
+        for field in ("store_id", "name", "address", "latitude", "longitude")
+    }
+    disk_cache.write_entry(str(old_key), _ID_MAP_NAMESPACE, payload)
+
+
+def _recall_id_mapping(old_key) -> dict | None:
+    """Directory-entry snapshot learned for ``old_key``, or None."""
+    if not old_key:
+        return None
+    payload = disk_cache.read_fresh(
+        str(old_key), _ID_MAP_NAMESPACE, ttl=_ID_MAP_TTL
+    )
+    if isinstance(payload, dict) and payload.get("store_id"):
+        return dict(payload)
+    return None
+
+
+def _remember_mapping_by_name(store: dict, session) -> None:
+    """Learn oldPKey->pkeynew for a stocked store via its directory name."""
+    name = store.get("name") or ""
+    if not name:
+        return
+    try:
+        hits = family_catalog.search_stores(name, session=session)
+    except Exception:
+        return
+    for hit in hits or []:
+        if normalize_name(hit.get("name") or "") == normalize_name(name):
+            _remember_id_mapping(store.get("store_id"), hit)
+            return
+
+
+def _catalog_hit_from_specific(old_key, latitude, longitude, session) -> dict | None:
+    """Resolve a bare oldPKey to a directory entry via a specific query.
+
+    The ``OldPKeys``-restricted upstream query returns the requested
+    store's identity even when the nearby-all list omits it (zero
+    stock).  Only the identity (name/address/coordinates) is taken
+    from that row — its stock figures are not trusted (the specific
+    endpoint can serve stale snapshots for stores absent from the
+    current sync); the caller re-queries stock at the resolved
+    coordinates to decide stocked vs zero.  The directory entry for
+    the name (authoritative pkeynew + coordinates) wins when found,
+    and the pairing is remembered as an id mapping.
+    """
+    try:
+        rows = nearby_stock(
+            latitude,
+            longitude,
+            session=session,
+            enrich=False,
+            old_pkeys=[str(old_key)],
+            include_zero=True,
+        )
+    except Exception:
+        return None
+    row = next(
+        (s for s in rows if str(s.get("store_id")) == str(old_key)), None
+    )
+    if row is None:
+        return None
+    name = row.get("name") or ""
+    if name:
+        try:
+            hits = family_catalog.search_stores(name, session=session)
+        except Exception:
+            hits = []
+        for hit in hits or []:
+            if normalize_name(hit.get("name") or "") == normalize_name(name):
+                _remember_id_mapping(old_key, hit)
+                return hit
+    return {
+        "store_id": row.get("store_id"),
+        "name": row.get("name"),
+        "address": row.get("address"),
+        "latitude": row.get("latitude"),
+        "longitude": row.get("longitude"),
+    }
+
+
 def store_stock(
     store_id: str,
     latitude: float,
@@ -149,9 +254,13 @@ def store_stock(
     the stock ``oldPKey`` entry.  A catalog-known store that the
     (successful) stock query omits has zero stock — the upstream
     omits zero-stock stores — and is returned as a zero-stock store
-    rather than ``None``.  A bare ``oldPKey`` with zero stock cannot
-    be synthesized (the directory carries no oldPKey mapping), so it
-    still returns ``None``; use the ``pkeynew`` id from ``search``.
+    rather than ``None``.  A bare ``oldPKey`` (the directory carries
+    no such mapping) resolves through the on-disk id mapping learned
+    while the store had stock (see ``_remember_id_mapping``), or —
+    failing that — identity from a specific ``OldPKeys`` query
+    resolved to a directory entry by name
+    (``_catalog_hit_from_specific``); the stock decision always comes
+    from a nearby-all query at the resolved coordinates.
     """
     # Scan unenriched: nearby payloads may list many stores, but only
     # the matched one (below) pays for price enrichment.
@@ -159,6 +268,11 @@ def store_stock(
         latitude, longitude, timeout=timeout, session=session, enrich=False
     ):
         if store["store_id"] == store_id:
+            # Learn the directory mapping now, while the store has
+            # stock, so a later sold-out query by this oldPKey can
+            # still resolve to a zero-stock store below.
+            if _recall_id_mapping(store_id) is None:
+                _remember_mapping_by_name(store, session)
             enrich_stores([store], latitude, longitude, session=session)
             return store
 
@@ -166,6 +280,26 @@ def store_stock(
         catalog_hit = family_catalog.get_store(str(store_id), session=session)
     except Exception:
         catalog_hit = None
+    if not catalog_hit:
+        # Bare oldPKey input: recall the directory entry learned
+        # while this store had stock (fresh directory entry for the
+        # mapped pkeynew wins over the remembered snapshot).
+        mapped = _recall_id_mapping(store_id)
+        if mapped is not None:
+            fresh = None
+            try:
+                fresh = family_catalog.get_store(
+                    mapped["store_id"], session=session
+                )
+            except Exception:
+                fresh = None
+            catalog_hit = fresh or mapped
+    if not catalog_hit:
+        # Last resort for a bare oldPKey: identity via the specific
+        # OldPKeys query, resolved to a directory entry by name.
+        catalog_hit = _catalog_hit_from_specific(
+            store_id, latitude, longitude, session
+        )
     if (
         catalog_hit
         and catalog_hit.get("latitude") is not None
@@ -192,6 +326,7 @@ def store_stock(
                 )
                 if recomputed is not None:
                     store["distance_m"] = recomputed
+                _remember_id_mapping(store.get("store_id"), catalog_hit)
                 enrich_stores([store], latitude, longitude, session=session)
                 return store
         # The catalog knows this store, and the stock query centered
@@ -395,7 +530,11 @@ def search_stores(
         if match is not None:
             # Directory ids (pkeynew) cannot always be used with the
             # stock API; replace with the stock oldPKey so that
-            # search -> store chaining works for merged hits.
+            # search -> store chaining works for merged hits.  Also
+            # remember the pairing (snapshot before the id swap) so a
+            # later sold-out store query by oldPKey resolves back to
+            # this directory entry.
+            _remember_id_mapping(match.get("store_id"), dict(hit))
             hit["store_id"] = match.get("store_id", hit.get("store_id"))
             for field in (
                 "total_qty", "categories", "discount_rate",

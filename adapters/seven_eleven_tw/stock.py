@@ -126,6 +126,14 @@ def nearby_stock(
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
     ):
         kwargs["enrich"] = enrich
+    if "filter_zero" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        # Nearby semantics (both chains): only stores with discounted
+        # stock are listed, so zero-stock stores never consume a
+        # --limit slot.  Search summaries pass filter_zero=False and
+        # keep zero stores for the merge (total_qty 0 semantics).
+        kwargs["filter_zero"] = True
     return _nearby_stock_live(latitude, longitude, http, timeout, **kwargs)
 
 
@@ -563,6 +571,7 @@ def _nearby_stock_live(
     limit: int | None = None,
     fill_info: bool = True,
     enrich: bool = True,
+    filter_zero: bool = False,
 ) -> list[dict]:
     # Price-index load is independent of the stock call: start it now,
     # collect it at enrichment time below.
@@ -590,6 +599,8 @@ def _nearby_stock_live(
     stores.sort(
         key=lambda s: s["distance_m"] if s["distance_m"] is not None else float("inf")
     )
+    if filter_zero:
+        stores = [s for s in stores if (s.get("total_qty") or 0) > 0]
     if limit is not None:
         stores = stores[:limit]
     if enrich and fill_info:
