@@ -46,11 +46,41 @@ order (first configured source wins):
    hands out only short-lived access tokens. Set
    `DUSKDEAL_711_TOKEN_URL` to use a different broker, or to `""` to
    disable the bundled default.
-4. **Static fallback**: GitHub Pages store catalog (locations only, no
-   stock; responses carry `stock_source: "static_catalog"` + a warning).
+With none of these configured, 7-ELEVEN queries fail with an
+`upstream_error` — there is no static catalog fallback; everything
+runs against the live APIs.
 
-FamilyMart needs no auth (`MapProductInfo`, live). Both chains apply a
-70% discount rate to near-expiry items.
+FamilyMart needs no auth (`MapProductInfo`, live). Discounts are
+per-chain (and, for 7-ELEVEN, per current time):
+
+- **FamilyMart 友善食光**: near-expiry items are released from
+  17:00, and any near-expiry item the APIs surface is 7折 — no
+  time-based branching; returned products always carry
+  `discount_rate: 0.7`.
+- **7-ELEVEN i珍食** (Asia/Taipei): 65折 10:00–17:00 and
+  20:00–03:00, 8折 19:00–19:59, and no discount window
+  17:00–19:00 / 03:00–10:00. Outside a window, `discount_rate` and
+  every `discounted_price` are `null` (never guessed).
+
+## Prices (direct, online)
+
+Stock endpoints carry codes/names/quantities only, so product prices
+are filled in by direct lookups against each chain's official API
+(never third-party static files), then `discounted_price` is
+`round(price * discount_rate)` (half-up) using the chain's current
+rate (see above; `null` outside any 7-ELEVEN window):
+
+- **FamilyMart**: `GET app3.family.com.tw/api/familysearch/GetRetailSearchV2`
+  with `keyword=product-<CMNO>` batched (50/call); name fallback
+  matches exactly after stripping the 配貨 prefix. Conflicting
+  prices are omitted (`price: null`), never guessed.
+- **7-ELEVEN**: `GET www.7-11.com.tw/freshfoods/Read_Food_xml_hot.aspx`
+  per fresh-food category (cached in-process for 1h), matched by
+  exact (then normalized-exact) product name.
+
+Store catalogs are likewise online: FamilyMart's store list comes
+from `POST family.map.com.tw/.../Select_StoreName`, 7-ELEVEN's from
+LoveFood's `Master/FrontendStore/GetStoreByAddress`.
 
 ## One-time setup for your own credentials (optional)
 
@@ -131,15 +161,19 @@ Output format (`nearby` example):
 ```text
 duskdeal-cli
 ├── adapters/
+│   ├── base.py            # AdapterError + Adapter descriptor contract
+│   ├── registry.py        # auto-discovers adapters/*/stock.py by chain id
 │   ├── seven_eleven_tw/
 │   │   ├── auth.py        # exchange/refresh/broker token flow, mall.env loading,
 │   │   │                  # prefs decoding, web-login helpers
-│   │   └── stock.py       # LoveFood nearby/detail (live) + static fallback
+│   │   ├── stock.py       # LoveFood nearby/detail (live only)
+│   │   └── catalog.py     # 7-ELEVEN online catalog/prices (official APIs)
 │   └── family_mart_tw/
-│       └── stock.py       # 友善食光 live stock (no auth)
-├── catalog/               # static store/product reference data
-│   ├── stores.py
-│   └── products.py
+│       ├── stock.py       # 友善食光 live stock (no auth)
+│       └── catalog.py     # FamilyMart online catalog/prices (official APIs)
+├── catalog/               # thin facades only: dispatch by chain id to
+│   ├── stores.py          #   each adapter's own catalog.py (no per-chain
+│   └── products.py        #   logic lives here)
 ├── cli/
 │   ├── main.py            # entry point (duskdeal)
 │   ├── nearby.py / store.py / search.py
@@ -154,11 +188,46 @@ duskdeal-cli
 └── tests/
 ```
 
+## Adding a new chain
+
+Chains are auto-discovered: `adapters.registry` scans every
+`adapters/<name>/stock.py`, so adding one needs **no edits to `cli/`
+or `catalog/`** — both stock and catalog handling live in the
+adapter package. Create `adapters/<name>/stock.py` providing
+(see `adapters/base.py` for the full contract):
+
+- `nearby_stock(lat, lng)` and `store_stock(store_id, lat, lng)`
+- an error class subclassing `adapters.base.AdapterError`
+- optionally: `CHAIN` (defaults to the folder name with `_` → `-`),
+  `DISPLAY_NAME`, `REQUIRES_COORDINATES` / `DEFAULT_COORDINATES`,
+  and the `search_stores` / `nearby_with_warnings` /
+  `store_with_warnings` hooks for chain-specific search or fallback
+  policy.
+
+And `adapters/<name>/catalog.py` for its online catalog/prices:
+direct-upstream `list_stores` / `search_stores` / `get_store` /
+`lookup_product` / `get_product_by_id` functions (all fail-soft),
+plus `enrich_products(products, session=None)` to fill
+`price` / `discounted_price` / `picture_url` on stock products and
+a `format_catalog_product` hook. There is no static catalog — do
+not add pre-generated data files; call the chain's official APIs.
+A chain without catalogs can omit the file.
+
+The new chain immediately appears in `--chain` choices for
+`nearby` / `store` / `search` and in `catalog` lookups. (The
+`setup` credential commands remain 7-ELEVEN-specific; a chain that
+needs its own credential import can add its own hook later.)
+
 ## API notes
 
 ### FamilyMart Taiwan （友善食光）
 - `POST https://stamp.family.com.tw/api/maps/MapProductInfo` — no auth,
   fixed `ProjectCode: "202106302"`, stock syncs ~30 min, 70% off.
+- Prices: `GET https://app3.family.com.tw/api/familysearch/GetRetailSearchV2?keyword=product-<CMNO>,...&languageCode=zh-TW`
+  (batched, exact-match only; name fallback strips the 配貨 prefix).
+  Store list: `POST https://family.map.com.tw/famiport/api/dropdownlist/Select_StoreName`
+  with `{"store": ""}` (its `pkeynew` id is not always the stock
+  API's `oldPKey`).
 
 ### 7-ELEVEN Taiwan （i珍食）
 - API: `https://lovefood.openpoint.com.tw/LoveFood/api/...`, called
@@ -188,8 +257,12 @@ duskdeal-cli
   `DUSKDEAL_711_TOKEN_URL` (broker; `""` disables the bundled default).
 - Nearby-list categories are summaries (name/qty, no item list);
   item-level products come from `GetStoreDetail`.
-- Without any live source, falls back to the static store catalog
-  (7,426 stores on GitHub Pages, locations only).
+- i珍食 discount windows (Asia/Taipei): 65折
+  10:00–17:00 / 20:00–03:00, 8折 19:00–19:59; outside these windows
+  `discount_rate` / `discounted_price` are `null`.
+- Without any live source, queries fail (`upstream_error`); there is
+  no static fallback. Store name/address search uses
+  `Master/FrontendStore/GetStoreByAddress` (keyword query param).
 
 ## Development
 
@@ -204,7 +277,7 @@ node --check worker/src/index.js   # Worker syntax (or deploy with wrangler)
 
 ## Roadmap
 
-1. [x] 7-ELEVEN adapter (live + static fallback) and FamilyMart adapter
+1. [x] 7-ELEVEN adapter (live only, direct prices) and FamilyMart adapter
 2. [x] `nearby` / `store` / `search` commands, store & product catalogs
 3. [x] Credential imports (HAR, prefs/device, manual) and interactive web login (GID)
 4. [x] Public token broker deployed as bundled default (zero-config users)

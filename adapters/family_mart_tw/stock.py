@@ -2,8 +2,10 @@
 
 Upstream: ``POST https://stamp.family.com.tw/api/maps/MapProductInfo``
 with a fixed ``ProjectCode`` and coordinates; no login or token needed.
-Responses carry product codes, names, and quantities only; prices come
-from ``catalog.products``. Stock is discounted to 70% (7折) and the
+Responses carry product codes, names, and quantities only; prices are
+filled in from FamilyMart's official retail-search API directly
+(``adapters.family_mart_tw.catalog``).
+Stock is discounted to 70% (7折) and the
 upstream data syncs roughly every 30 minutes.
 
 Note: the stdlib ``urllib`` client gets its connection dropped by this
@@ -14,10 +16,19 @@ from __future__ import annotations
 
 import requests
 
+from adapters.base import AdapterError
+from adapters.family_mart_tw import catalog as family_catalog
+
 API_URL = "https://stamp.family.com.tw/api/maps/MapProductInfo"
 PROJECT_CODE = "202106302"
 CHAIN = "family-mart-tw"
-DISCOUNT_RATE = 0.7
+DISPLAY_NAME = "FamilyMart"
+# The upstream API only queries by coordinates, so store lookup
+# requires --lat/--lng near the store (see adapters.base.Adapter).
+REQUIRES_COORDINATES = True
+DISCOUNT_RATE = 0.7  # 友善食光 (released from 17:00): any near-expiry item returned is 7折
+
+# Online catalog/price sources live in adapters.family_mart_tw.catalog.
 
 _HEADERS = {
     "Accept": "application/json, text/plain, */*",
@@ -30,7 +41,7 @@ _HEADERS = {
 }
 
 
-class FamilyMartError(RuntimeError):
+class FamilyMartError(AdapterError):
     """The FamilyMart upstream API failed or returned unexpected data."""
 
 
@@ -68,6 +79,21 @@ def nearby_stock(
 
     stores = [_normalize_store(store) for store in payload["data"]]
     stores.sort(key=lambda store: store["distance_m"] if store["distance_m"] is not None else float("inf"))
+
+    # Prices are not in this payload; fill them from the official
+    # retail-search API directly (see catalog.enrich_products).
+    # Enrichment is best-effort and never fails the stock query.
+    all_products = [
+        product
+        for store in stores
+        for category in store["categories"]
+        for subcategory in category["subcategories"]
+        for product in subcategory["products"]
+    ]
+    try:
+        family_catalog.enrich_products(all_products, session=http)
+    except Exception:  # pragma: no cover - enrich_products already fails soft
+        pass
     return stores
 
 
@@ -101,6 +127,10 @@ def _normalize_store(store: dict) -> dict:
                     "code": product.get("code"),
                     "name": product.get("name"),
                     "qty": product.get("qty", 0),
+                    # Filled by catalog.enrich_products after normalization.
+                    "price": None,
+                    "discounted_price": None,
+                    "picture_url": None,
                 }
                 for product in subcategory.get("products") or []
                 if product.get("qty", 0) > 0

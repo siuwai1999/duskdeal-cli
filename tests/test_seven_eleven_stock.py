@@ -2,9 +2,10 @@
 
 The live API is exercised through a fake HTTP session that records
 every URL, so tests can prove requests go to
-``lovefood.openpoint.com.tw`` (exchange/refresh + business APIs, plus
-the static GitHub Pages catalog) and never to Friendly-Cat's
-``proxy.friendlycat.app`` worker.
+``lovefood.openpoint.com.tw`` (exchange/refresh + business APIs) and
+never to Friendly-Cat's ``proxy.friendlycat.app`` worker.  There is
+no static catalog: without live credentials the adapter raises
+instead of falling back to a pre-generated store list.
 """
 
 from __future__ import annotations
@@ -32,26 +33,6 @@ _ENV_VARS = [
     "MID",
     "GID",
 ]
-
-STATIC_STORES = [
-    {
-        "serial": "254878",
-        "name": "一零一",
-        "phone": "(02)27222342",
-        "addr": "台北市信義區信義路五段7號35樓",
-        "lat": 25.033373,
-        "lng": 121.565077,
-    },
-    {
-        "serial": "999999",
-        "name": "遠方店",
-        "phone": "",
-        "addr": "高雄市",
-        "lat": 22.62,
-        "lng": 120.28,
-    },
-]
-
 
 @pytest.fixture(autouse=True)
 def clean_credentials(monkeypatch, tmp_path):
@@ -92,7 +73,8 @@ class FakeResponse:
 
 
 class FakeHTTP:
-    """Records calls; serves exchange/refresh/business posts and static GETs."""
+    """Records calls; serves exchange/refresh/business posts.  GETs are
+    only the price-feed enrichment, which fails soft on fake data."""
 
     def __init__(
         self,
@@ -170,9 +152,10 @@ class FakeHTTP:
             return FakeResponse(self._detail_payload)
         raise AssertionError(f"unexpected POST {url}")
 
-    def get(self, url, timeout=None):
-        self.gets.append((url, {"timeout": timeout}))
-        return FakeResponse(STATIC_STORES)
+    def get(self, url, **kwargs):
+        self.gets.append((url, kwargs))
+        # No .content XML: price enrichment must fail soft to None prices.
+        return FakeResponse("")
 
     @property
     def urls(self):
@@ -397,6 +380,11 @@ def test_local_credentials_take_precedence_over_broker(monkeypatch):
 
 def test_nearby_live_normalizes_without_cf_worker(monkeypatch):
     set_credentials(monkeypatch)
+    # Pin the time-based i珍食 rate so the test is clock-independent.
+    monkeypatch.setattr(
+        "adapters.seven_eleven_tw.catalog.current_discount_rate",
+        lambda now=None: 0.65,
+    )
     http = FakeHTTP(nearby_payload=NEARBY_PAYLOAD)
 
     stores = stock.nearby_stock(25.033, 121.565, session=http)
@@ -413,7 +401,11 @@ def test_nearby_live_normalizes_without_cf_worker(monkeypatch):
     assert len(stores) == 1
     store = stores[0]
     assert store["store_id"] == "254878"
-    assert store["address"] == "台北市信義區信義路五段7號35樓"  # static enrichment
+    # The live stock payload carries no address/coords; no static
+    # enrichment exists anymore, so they stay None.
+    assert store["address"] is None
+    assert store["latitude"] is None
+    assert store["discount_rate"] == 0.65
     assert store["stock_source"] == "live"
     assert store["total_qty"] == 3  # store RemainingQty, not the category sum
     assert store["distance_m"] == 42
@@ -421,7 +413,11 @@ def test_nearby_live_normalizes_without_cf_worker(monkeypatch):
     assert category["code"] == "101"
     assert category["name"] == "飯糰"
     products = category["subcategories"][0]["products"]
-    assert products == [{"code": "", "name": "鮭魚飯糰", "qty": 2}]  # qty 0 filtered
+    # qty 0 filtered; price enrichment fails soft against the fake session.
+    assert products == [{
+        "code": "", "name": "鮭魚飯糰", "qty": 2,
+        "price": None, "discounted_price": None, "picture_url": None,
+    }]
 
 
 def test_nearby_category_without_itemlist_is_preserved(monkeypatch):
@@ -454,33 +450,26 @@ def test_nearby_category_without_itemlist_is_preserved(monkeypatch):
     assert category["subcategories"][0]["products"] == []
 
 
-def test_nearby_without_credentials_uses_static_and_posts_nothing():
+def test_nearby_without_credentials_raises_and_makes_no_network_calls():
+    """No static fallback: without credentials the adapter fails loudly."""
     http = FakeHTTP()
 
-    stores = stock.nearby_stock(25.033, 121.565, session=http)
+    with pytest.raises(stock.SevenElevenError, match="credentials not configured"):
+        stock.nearby_stock(25.033, 121.565, session=http)
 
     assert http.posts == []
+    assert http.gets == []
     http.assert_no_cf_worker()
-    assert [s["store_id"] for s in stores] == ["254878"]
-    assert stores[0]["stock_source"] == "static_catalog"
-    assert stores[0]["total_qty"] == 0
-    assert stores[0]["categories"] == []
 
 
-def test_store_without_credentials_does_not_fabricate_stock():
-    """Regression: static fallback must not present the global product
-    catalog as this store's stock."""
+def test_store_without_credentials_raises_and_makes_no_network_calls():
     http = FakeHTTP()
 
-    store = stock.store_stock("254878", 25.033, 121.565, session=http)
+    with pytest.raises(stock.SevenElevenError, match="credentials not configured"):
+        stock.store_stock("254878", 25.033, 121.565, session=http)
 
     assert http.posts == []
-    assert [url for url, _ in http.gets] == [stock.STATIC_STORES_URL]
-    assert store["name"] == "一零一"
-    assert store["total_qty"] == 0
-    assert store["categories"] == []
-    assert store["stock_source"] == "static_catalog"
-    assert stock.store_stock("000000", 25.033, 121.565, session=http) is None
+    assert http.gets == []
 
 
 def test_store_live_rejects_mismatched_store_no(monkeypatch):
@@ -509,6 +498,65 @@ def test_live_401_refreshes_token_once(monkeypatch):
         "Bearer access-r1"
     )
     http.assert_no_cf_worker()
+
+
+@pytest.mark.parametrize(
+    "hour,minute,expected",
+    [
+        (9, 59, None),
+        (10, 0, 0.65),
+        (16, 59, 0.65),
+        (17, 0, None),
+        (18, 59, None),
+        (19, 0, 0.8),
+        (19, 59, 0.8),
+        (20, 0, 0.65),
+        (23, 59, 0.65),
+        (0, 0, 0.65),
+        (2, 59, 0.65),
+        (3, 0, None),
+    ],
+)
+def test_current_discount_rate_windows(hour, minute, expected):
+    """i珍食: 65折 10:00-17:00 / 20:00-03:00, 8折 19:00-19:59, else None."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from adapters.seven_eleven_tw.catalog import current_discount_rate
+
+    now = datetime(2026, 12, 12, hour, minute, tzinfo=ZoneInfo("Asia/Taipei"))
+    assert current_discount_rate(now) == expected
+
+
+def test_enrich_products_uses_time_based_discount(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from adapters.seven_eleven_tw import catalog as seven_catalog
+    from adapters.base import normalize_name
+
+    entry = {"name": "鮭魚飯糰", "price": 79, "picture_url": "https://example.test/x.png"}
+    monkeypatch.setattr(
+        seven_catalog, "_load_price_index",
+        lambda session=None: {normalize_name("鮭魚飯糰"): entry},
+    )
+
+    # 19:00 window: 79 * 0.8 = 63.2 -> 63
+    products = [{"code": "", "name": "鮭魚飯糰", "qty": 1,
+                 "price": None, "discounted_price": None, "picture_url": None}]
+    seven_catalog.enrich_products(
+        products, now=datetime(2026, 12, 12, 19, 30, tzinfo=ZoneInfo("Asia/Taipei"))
+    )
+    assert products[0]["price"] == 79
+    assert products[0]["discounted_price"] == 63
+
+    # No-window hour: price still looked up, discounted price stays None.
+    products2 = [dict(products[0], discounted_price=None)]
+    seven_catalog.enrich_products(
+        products2, now=datetime(2026, 12, 12, 18, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+    )
+    assert products2[0]["price"] == 79
+    assert products2[0]["discounted_price"] is None
 
 
 def test_live_401_reexchanges_when_refresh_fails(monkeypatch):

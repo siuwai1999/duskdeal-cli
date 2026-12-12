@@ -50,14 +50,39 @@ class FakeResponse:
         return self._payload
 
 
+class FakeGetResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._payload
+
+
 class FakeSession:
+    """MapProductInfo POSTs plus retail-search GETs for price enrichment."""
+
     def __init__(self, payload):
         self.payload = payload
         self.calls = []
+        self.get_calls = []
 
     def post(self, url, **kwargs):
         self.calls.append((url, kwargs))
         return FakeResponse(self.payload)
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.get_calls.append((url, params))
+        # Direct price lookup for the tuna rice ball in PAYLOAD.
+        return FakeGetResponse({
+            "isSuccess": True,
+            "result": {"storeInfo": {"product": [{
+                "id": "product-0632002", "name": "二配鮪魚飯糰",
+                "price": "35", "image": "https://example.test/0632002.png",
+            }]}},
+        })
 
 
 def test_nearby_stock_normalizes_and_filters_zero_qty():
@@ -73,7 +98,14 @@ def test_nearby_stock_normalizes_and_filters_zero_qty():
     assert store["discount_rate"] == 0.7
     assert store["total_qty"] == 3
     products = store["categories"][0]["subcategories"][0]["products"]
-    assert products == [{"code": "0632002", "name": "二配鮪魚飯糰", "qty": 3}]
+    # Price comes from the direct retail-search lookup: 35 -> 7折 = 25
+    # (Math.round half-up, matching Friendly-Cat's display math).
+    assert products == [{
+        "code": "0632002", "name": "二配鮪魚飯糰", "qty": 3,
+        "price": 35, "discounted_price": 25,
+        "picture_url": "https://example.test/0632002.png",
+    }]
+    assert session.get_calls[0][1]["keyword"] == "product-0632002"
 
 
 def test_store_stock_matches_by_id():
