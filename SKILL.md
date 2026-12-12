@@ -15,7 +15,7 @@ description: 使用 duskdeal CLI 查台灣超商即期折價與庫存。當使�
 | 某間門市的品名明細 | `duskdeal store <chain> <store_id> --lat .. --lng ..`（先 nearby/search 拿到 store_id） |
 | 用店名／地址關鍵字找門市（全台目錄） | `duskdeal search "<關鍵字>"` |
 
-chain：`seven-eleven-tw`、`family-mart-tw`、`all`（預設 all）。
+chain：`seven-eleven-tw`、`family-mart-tw`、`all`（`all` 僅 `nearby`/`search` 用且為預設；`store` 用必填的單一 chain）。
 
 ## 省 token 的用量紀律
 
@@ -33,16 +33,16 @@ chain：`seven-eleven-tw`、`family-mart-tw`、`all`（預設 all）。
 - **全家零庫存門市**：門市存在但賣完時，`store family-mart-tw <pkeynew>`（含不給座標時以目錄座標解析）回 `total_qty: 0` 的門市而不是 `store_not_found`；只有目錄真的查無此店才回 not_found。裸 `oldPKey`（如 007122）在零庫存時靠先前有貨時學到的 id 對應（disk cache，30 天）回零庫存門市；從未記錄過的 oldPKey 則以指定門市查詢取得身分再對目錄解析，同樣回零庫存門市而不是誤報失敗。
 - **`nearby` 只列有即期庫存的門市**（兩家一致，零庫存不佔 `--limit` 名額）。要用門市沒貨、或總量是 0，查該店用 `store`；用 `search` 看近距離命中也是 0（已查詢）不是缺席。
 - **庫存易變**：數量是查詢當下快照，回答時務必提醒使用者「庫存可能已變動，建議前往前再確認」。
-- exit code：0 成功（部分鏈失敗時 exit 仍為 0，該鏈錯誤列在 `warnings`）、1 找不到地址/門市、2 全部已選鏈皆失敗（`upstream_error`，不回傳任何部分結果）。`--limit 0` 為不查上游直接回空結果，exit 0。
+- exit code：0 成功（部分鏈失敗時 exit 仍為 0，該鏈錯誤列在 `warnings`）、1 找不到地址/門市、2 座標不合法，或全部已選鏈皆失敗（後者為 `upstream_error`，不回傳任何部分結果）。`--limit 0` 為不查上游直接回空結果，exit 0。
 
 ## 範例流程
 
-使用者：「鹽埕區附近有什麼 i珍食？」
+使用者：「信義區附近有什麼 i珍食？」
 
 ```bash
-duskdeal nearby --address "高雄市鹽埕區大勇路106號" --chain seven-eleven-tw --limit 5 --compact
+duskdeal nearby --address "臺北市信義區信義路五段7號 台北101" --chain seven-eleven-tw --limit 5 --compact
 # 從結果挑最近一家的 store_id，再查品名：
-duskdeal store seven-eleven-tw <store_id> --address "高雄市鹽埕區大勇路106號" --compact
+duskdeal store seven-eleven-tw <store_id> --address "臺北市信義區信義路五段7號 台北101" --compact
 ```
 
 回答時以「門市名 + 距離 + 分類/品名 + 折扣率（若有）」呈現，並附上 updated_at 與庫存易變提醒。
