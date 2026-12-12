@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from adapters import cache as disk_cache
-from adapters.base import AdapterError
+from adapters.base import AdapterError, SearchResults
 from adapters.http_client import http_client
 from adapters.seven_eleven_tw import auth, catalog as seven_catalog
 
@@ -275,7 +275,7 @@ def search_stores(
     summary_thread.start()
     hits = stores_by_keyword(keyword, timeout=timeout, session=http)
     if not hits:
-        return []
+        return SearchResults([])
 
     for hit in hits:
         hit["distance_m"] = _distance_m(
@@ -293,11 +293,19 @@ def search_stores(
         for hit in hits
         if hit.get("distance_m") is not None and hit["distance_m"] <= _SEARCH_MERGE_RADIUS_M
     ]
+    warnings: list[str] = []
     if near:
         summary_thread.join()
-        nearby = (
-            [] if "error" in summary_box else summary_box.get("result") or []
-        )
+        if "error" in summary_box:
+            # Directory hits are still returned, but the failed merge
+            # must be visible — null stock fields alone look exactly
+            # like far-away hits that were never queried.
+            warnings.append(
+                f"{DISPLAY_NAME}: nearby stock merge failed: {summary_box['error']}"
+            )
+            nearby = []
+        else:
+            nearby = summary_box.get("result") or []
         stock_by_id = {store["store_id"]: store for store in nearby}
 
     rate = seven_catalog.current_discount_rate()
@@ -321,7 +329,7 @@ def search_stores(
             hit["updated_at"] = None
     # Prices only for hits that survived slicing and actually merged.
     _enrich_store_prices(merged, http)
-    return hits
+    return SearchResults(hits, warnings=warnings)
 
 
 # ---------------------------------------------------------------------------

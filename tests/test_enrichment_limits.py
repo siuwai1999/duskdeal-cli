@@ -347,6 +347,39 @@ def test_nearby_all_limit_enriches_only_merged_winners(two_fake_chains, capsys):
         assert product["price"] == 77
 
 
+def test_search_merge_warning_reaches_payload(capsys):
+    """A chain whose stock merge failed returns directory hits plus a
+    warning; the CLI payload must carry it (not silent nulls)."""
+    from adapters.base import SearchResults
+
+    registry.reset_registry()
+    registry._REGISTRY = {}
+    registry.register_module(types.SimpleNamespace(
+        CHAIN="fake-tw", DISPLAY_NAME="Fake",
+        nearby_stock=lambda lat, lng, **kw: [],
+        store_stock=lambda *a, **kw: None,
+        search_stores=lambda keyword, lat, lng, **kw: SearchResults(
+            [{
+                "chain": "fake-tw", "store_id": "F1", "name": "Fake 鹽埕",
+                "distance_m": 10.0, "total_qty": None, "categories": [],
+            }],
+            warnings=["Fake: nearby stock merge failed: boom"],
+        ),
+    ))
+    try:
+        from cli.main import main
+
+        assert main([
+            "search", "fake", "--chain", "fake-tw",
+            "--lat", "25.033", "--lng", "121.565",
+        ]) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["warnings"] == ["Fake: nearby stock merge failed: boom"]
+        assert data["stores"][0]["total_qty"] is None
+    finally:
+        registry.reset_registry()
+
+
 def test_search_limit_forwarded_to_adapter(capsys):
     registry.reset_registry()
     seen = {}

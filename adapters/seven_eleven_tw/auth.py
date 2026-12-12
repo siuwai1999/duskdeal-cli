@@ -48,6 +48,7 @@ import base64
 import hashlib
 import json
 import os
+import threading
 import time
 import urllib.parse
 from datetime import datetime
@@ -80,6 +81,15 @@ _CACHE: dict = {
 # token instead of paying a broker/exchange round trip every run.
 _TOKEN_DISK_NAMESPACE = "seven-access-token"
 _TOKEN_DISK_KEY = "access-token"
+
+# Serializes token acquisition across threads.  Parallel callers
+# (e.g. search running the directory lookup and the nearby summary
+# concurrently) must not each fire a broker/exchange request on a
+# cold cache: the first thread fetches under the lock, the rest
+# re-check the cache inside the lock and reuse its result
+# (double-checked locking).  RLock because the locked acquisition
+# path itself calls the (also locked) refresh/exchange helpers.
+_TOKEN_LOCK = threading.RLock()
 
 # Identical to Friendly-Cat Worker's TOKEN_REQUEST_HEADERS.
 _TOKEN_REQUEST_HEADERS = {
@@ -416,10 +426,11 @@ def _load_access_token(source_key) -> str | None:
 
 
 def invalidate_cached_token() -> None:
-    _CACHE.update(
-        access_token=None, refresh_token=None, expires_at=0.0, member_key=None
-    )
-    disk_cache.delete_entry(_TOKEN_DISK_KEY, _TOKEN_DISK_NAMESPACE)
+    with _TOKEN_LOCK:
+        _CACHE.update(
+            access_token=None, refresh_token=None, expires_at=0.0, member_key=None
+        )
+        disk_cache.delete_entry(_TOKEN_DISK_KEY, _TOKEN_DISK_NAMESPACE)
 
 
 def _available_refresh_token() -> str | None:
@@ -661,17 +672,54 @@ def exchange_member_token(
     member_token: str | None = None,
 ) -> str:
     """Exchange a UniopenMemberToken for AccessToken + RefreshToken."""
-    token = member_token if member_token is not None else _resolve_member_token()
-    payload = _post_token(
-        EXCHANGE_PATH,
-        {"UniopenMemberToken": token},
-        http,
-        timeout,
-        "token exchange",
-    )
-    access_token = _store_token_response(payload, "token exchange", keep_refresh=False)
-    _CACHE["member_key"] = _member_source_key()
-    return access_token
+    with _TOKEN_LOCK:
+        return _exchange_member_token_unlocked(
+            http, timeout=timeout, member_token=member_token
+        )
+
+
+def _wait_for_next_second() -> None:
+    """Sleep until the wall clock crosses into the next second (+buffer)."""
+    time.sleep(1.0 - (time.time() % 1.0) + 0.05)
+
+
+def _exchange_member_token_unlocked(
+    http: requests.Session | None = None,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    member_token: str | None = None,
+) -> str:
+    # A generated mid_v is deterministic within a wall-clock second
+    # (its timestamp has second precision), and the server treats
+    # member tokens as single-use: two exchanges minted in the same
+    # second — e.g. rapid cold-cache CLI runs — collide with
+    # "already used".  Regenerating in the next second mints a fresh
+    # token, so generated-token exchanges get one retry after waiting
+    # for the second boundary.  Explicitly supplied tokens (captured
+    # mid_v) are single-use by construction; retrying the identical
+    # value cannot succeed, so they are not retried.
+    generated = member_token is None and not get_env_member_token()
+    for attempt in range(2):
+        token = member_token if member_token is not None else _resolve_member_token()
+        try:
+            payload = _post_token(
+                EXCHANGE_PATH,
+                {"UniopenMemberToken": token},
+                http,
+                timeout,
+                "token exchange",
+            )
+            access_token = _store_token_response(
+                payload, "token exchange", keep_refresh=False
+            )
+        except SevenElevenAuthError:
+            if not generated or attempt == 1:
+                raise
+            _wait_for_next_second()
+            continue
+        _CACHE["member_key"] = _member_source_key()
+        return access_token
+    raise SevenElevenAuthError("token exchange failed")  # pragma: no cover
 
 
 def refresh_access_token(
@@ -680,6 +728,15 @@ def refresh_access_token(
     timeout: float = DEFAULT_TIMEOUT,
 ) -> str:
     """Renew the access token via the cached (or env-supplied) RefreshToken."""
+    with _TOKEN_LOCK:
+        return _refresh_access_token_unlocked(http, timeout=timeout)
+
+
+def _refresh_access_token_unlocked(
+    http: requests.Session | None = None,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> str:
     refresh_token = _available_refresh_token()
     if not refresh_token:
         raise SevenElevenAuthError("no cached 7-ELEVEN refresh token")
@@ -715,7 +772,23 @@ def get_access_token(
 
     With ``force_refresh=True`` a new exchange is performed instead of
     using the cache (used after a refresh attempt has failed).
+
+    Thread-safe: concurrent callers on a cold cache are serialized
+    through ``_TOKEN_LOCK`` and re-check the in-process/disk cache
+    once inside the lock, so only one broker/exchange request fires.
     """
+    with _TOKEN_LOCK:
+        return _get_access_token_unlocked(
+            http, timeout=timeout, force_refresh=force_refresh
+        )
+
+
+def _get_access_token_unlocked(
+    http: requests.Session | None = None,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    force_refresh: bool = False,
+) -> str:
     source_key = _member_source_key()
     if source_key is None:
         # Raises with a message describing the missing configuration,

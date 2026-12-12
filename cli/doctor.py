@@ -20,7 +20,7 @@ def _version() -> str:
     try:
         return version("duskdeal-cli")
     except PackageNotFoundError:
-        return "0.2.0"
+        return "0.2.1"
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:

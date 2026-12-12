@@ -355,6 +355,152 @@ def test_broker_token_disk_cached_across_processes(monkeypatch, tmp_path):
     assert token_files, "broker token must be persisted with 600 permissions"
 
 
+def test_concurrent_broker_token_fetch_is_deduplicated(monkeypatch, tmp_path):
+    """Cold-cache parallel search spawns concurrent token fetches; the
+    broker must see exactly one request (double-checked locking)."""
+    import threading
+
+    from adapters.seven_eleven_tw import auth
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    for var in (
+        "DUSKDEAL_711_MALL_KEY", "DUSKDEAL_711_MID", "DUSKDEAL_711_GID",
+        "DUSKDEAL_711_UNIOPEN_MEMBER_TOKEN", "DUSKDEAL_711_REFRESH_TOKEN",
+        "DUSKDEAL_711_ACCESS_TOKEN", "MALL_KEY", "MID", "GID",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("DUSKDEAL_711_TOKEN_URL", "https://broker.example.com")
+    auth.invalidate_cached_token()
+
+    class SlowBrokerSession:
+        def __init__(self):
+            self.calls = 0
+            self.active = 0
+            self.max_active = 0
+            self._lock = threading.Lock()
+
+        def post(self, url, json=None, headers=None, timeout=None):
+            with self._lock:
+                self.calls += 1
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+                n = self.calls
+            time.sleep(0.05)
+            with self._lock:
+                self.active -= 1
+
+            class Resp:
+                ok = True
+                status_code = 200
+
+                def json(self):
+                    return {
+                        "access_token": f"broker-access-{n}",
+                        "expires_at": int(time.time()) + 600,
+                    }
+
+            return Resp()
+
+    session = SlowBrokerSession()
+    results: list[str] = []
+    errors: list[BaseException] = []
+
+    def worker():
+        try:
+            results.append(auth.get_access_token(session))
+        except BaseException as exc:  # noqa: BLE001 - collected for assert
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert errors == []
+    assert session.calls == 1, f"broker fetched {session.calls} times"
+    assert session.max_active == 1
+    assert set(results) == {"broker-access-1"}
+
+
+def test_exchange_retries_generated_token_after_already_used(monkeypatch, tmp_path):
+    """Generated mid_v tokens are deterministic per-second; an exchange
+    rejected as already-used succeeds when regenerated a second later."""
+    from adapters.seven_eleven_tw import auth
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    for var in (
+        "DUSKDEAL_711_MALL_KEY", "DUSKDEAL_711_MID", "DUSKDEAL_711_GID",
+        "DUSKDEAL_711_UNIOPEN_MEMBER_TOKEN", "DUSKDEAL_711_REFRESH_TOKEN",
+        "DUSKDEAL_711_ACCESS_TOKEN", "MALL_KEY", "MID", "GID",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("DUSKDEAL_711_TOKEN_URL", "")
+    auth.invalidate_cached_token()
+
+    tokens = iter(["generated-1", "generated-2"])
+    monkeypatch.setattr(auth, "_resolve_member_token", lambda: next(tokens))
+    monkeypatch.setattr(auth, "_wait_for_next_second", lambda: None)
+
+    class FakeExchange:
+        def __init__(self):
+            self.calls = 0
+            self.seen_tokens = []
+
+        def post(self, url, json=None, headers=None, timeout=None):
+            self.calls += 1
+            self.seen_tokens.append((json or {}).get("UniopenMemberToken"))
+            n = self.calls
+
+            class Resp:
+                ok = n > 1
+                status_code = 200 if n > 1 else 401
+
+                def json(self):
+                    if n == 1:
+                        return {"message": "uniopen 會員 token 已被使用"}
+                    return {"isSuccess": True, "element": {
+                        "AccessToken": "access-2",
+                        "RefreshToken": "refresh-2",
+                    }}
+
+            return Resp()
+
+    session = FakeExchange()
+    assert auth.exchange_member_token(session) == "access-2"
+    assert session.seen_tokens == ["generated-1", "generated-2"]
+
+
+def test_seven_search_merge_failure_surfaces_warning(monkeypatch):
+    """Nearby-summary failure must not silently degrade to null stock
+    fields: the search result carries a warning (CLI surfaces it)."""
+    from adapters.seven_eleven_tw import stock as seven_stock
+
+    monkeypatch.setattr(seven_stock, "has_live_credentials", lambda: True)
+    monkeypatch.setattr(
+        seven_stock, "stores_by_keyword",
+        lambda keyword, **kw: [{
+            "store_id": "262400", "name": "鹽埕",
+            "address": "高雄市鹽埕區大仁路137號",
+            "latitude": 22.62598, "longitude": 120.283281,
+            "chain": "seven-eleven-tw",
+        }],
+    )
+
+    def boom(*a, **kw):
+        raise seven_stock.SevenElevenError("token broker request failed (502)")
+
+    monkeypatch.setattr(seven_stock, "_nearby_stock_live", boom)
+    hits = seven_stock.search_stores(
+        "鹽埕", 22.6247842, 120.2847437, session=object()
+    )
+    assert hits[0]["total_qty"] is None  # directory hit still returned
+    warnings = getattr(hits, "warnings", [])
+    assert warnings and "502" in warnings[0]
+
+
 # ---------------------------------------------------------------------------
 # CLI wiring: --no-cache flag + doctor cache check
 # ---------------------------------------------------------------------------

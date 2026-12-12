@@ -20,7 +20,7 @@ import threading
 
 import requests
 
-from adapters.base import AdapterError, normalize_name
+from adapters.base import AdapterError, SearchResults, normalize_name
 from adapters.family_mart_tw import catalog as family_catalog
 from adapters.http_client import http_client
 
@@ -320,7 +320,7 @@ def search_stores(
     summary_thread.start()
     hits = family_catalog.search_stores(keyword, session=http)
     if not hits:
-        return []
+        return SearchResults([])
 
     for hit in hits:
         hit["distance_m"] = _distance_m(
@@ -338,11 +338,18 @@ def search_stores(
         for hit in hits
         if hit.get("distance_m") is not None and hit["distance_m"] <= _SEARCH_MERGE_RADIUS_M
     ]
+    warnings: list[str] = []
     if near:
         summary_thread.join()
-        nearby = (
-            [] if "error" in summary_box else summary_box.get("result") or []
-        )
+        if "error" in summary_box:
+            # Fail-soft merge, but never silent: null stock fields
+            # alone are indistinguishable from far-away hits.
+            warnings.append(
+                f"{DISPLAY_NAME}: nearby stock merge failed: {summary_box['error']}"
+            )
+            nearby = []
+        else:
+            nearby = summary_box.get("result") or []
         stock_by_name = {
             normalize_name(store.get("name") or ""): store for store in nearby
         }
@@ -370,4 +377,4 @@ def search_stores(
             hit["stock_source"] = None
             hit["updated_at"] = None
     enrich_stores(merged, latitude, longitude, session=http)
-    return hits
+    return SearchResults(hits, warnings=warnings)

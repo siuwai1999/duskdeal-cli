@@ -33,7 +33,11 @@ Optional stock attributes:
                                 non-default keyword search (default:
                                 ``nearby_stock`` filtered by keyword);
                                 ``limit`` slices directory hits by
-                                distance before stock merging
+                                distance before stock merging.  Return
+                                a :class:`SearchResults` to surface
+                                partial (stock-merge) failures as
+                                warnings instead of silently returning
+                                directory hits with null stock fields
     ``enrich_stores(stores, latitude, longitude)``
                                 fill address/price fields on fetched
                                 summaries in place (second phase of
@@ -82,6 +86,22 @@ class AdapterError(RuntimeError):
 
 class MissingCoordinatesError(AdapterError):
     """Store lookup was called without coordinates the chain requires."""
+
+
+class SearchResults(list):
+    """A store list carrying non-fatal ``warnings``.
+
+    Search hooks return this when the directory search succeeded but
+    an optional follow-up (live-stock merging) failed for some hits:
+    the hits are still returned (with null stock fields where the
+    merge failed) and the caller surfaces ``warnings`` instead of
+    silently presenting nulls.  Behaves exactly like a plain list
+    otherwise, so existing consumers are unaffected.
+    """
+
+    def __init__(self, stores=(), warnings=()):
+        super().__init__(stores)
+        self.warnings = list(warnings)
 
 
 def normalize_name(name: str) -> str:
@@ -306,7 +326,21 @@ class Adapter:
         longitude: float,
         limit: int | None = None,
     ) -> list[dict]:
-        """Keyword search over stores; default is nearby + name/address filter.
+        """Keyword search over stores (warnings dropped; see
+        :meth:`search_with_warnings`)."""
+        stores, _warnings = self.search_with_warnings(
+            keyword, latitude, longitude, limit=limit
+        )
+        return stores
+
+    def search_with_warnings(
+        self,
+        keyword: str,
+        latitude: float,
+        longitude: float,
+        limit: int | None = None,
+    ) -> tuple[list[dict], list[str]]:
+        """Keyword search returning ``(stores, warnings)``.
 
         ``limit`` is forwarded to search hooks so they can slice hits
         by distance before merging/enriching stock.  The default path
@@ -316,7 +350,11 @@ class Adapter:
         hook: Callable | None = getattr(self.stock, "search_stores", None)
         if hook is not None:
             kwargs = {"limit": limit} if _accepts(hook, "limit") else {}
-            return hook(keyword, latitude, longitude, **kwargs)
+            result = hook(keyword, latitude, longitude, **kwargs)
+            if isinstance(result, tuple):  # (stores, warnings) hooks
+                stores, warnings = result
+                return list(stores or []), list(warnings or [])
+            return list(result or []), list(getattr(result, "warnings", []) or [])
 
         keyword_lower = keyword.lower()
         result = []
@@ -335,7 +373,7 @@ class Adapter:
         if limit is not None:
             result = result[:limit]
         self.enrich_stores(result, latitude, longitude)
-        return result
+        return result, []
 
     # -- catalog (implemented online in the adapter's catalog.py)--------
 

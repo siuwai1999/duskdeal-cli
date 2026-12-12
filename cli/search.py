@@ -106,7 +106,7 @@ def _collect(args: argparse.Namespace) -> tuple[list[dict], list[str], bool]:
 
     def fetch(adapter):
         try:
-            return adapter.search(
+            return adapter.search_with_warnings(
                 keyword_lower, args.lat, args.lng, limit=args.limit
             ), None
         except AdapterError as exc:
@@ -118,20 +118,24 @@ def _collect(args: argparse.Namespace) -> tuple[list[dict], list[str], bool]:
         results = list(pool.map(fetch, selected))
 
     all_stores: list[dict] = []
-    failures: list[str] = []
+    warnings: list[str] = []
     successes = 0
-    for adapter, (chain_stores, exc) in zip(selected, results):
+    for adapter, (result, exc) in zip(selected, results):
         if exc is not None:
-            failures.append(f"{adapter.display_name}: {exc}")
+            warnings.append(f"{adapter.display_name}: {exc}")
             continue
         successes += 1
+        chain_stores, chain_warnings = result
+        # Partial failures (e.g. live-stock merge failed) stay visible
+        # as warnings alongside the directory hits they degraded.
+        warnings.extend(chain_warnings or [])
         all_stores.extend(chain_stores or [])
 
     all_stores.sort(key=_distance_key)
 
     if args.limit is not None:
         all_stores = all_stores[: args.limit]
-    return all_stores, failures, successes == 0
+    return all_stores, warnings, successes == 0
 
 
 def _resolve_ref_coords(args: argparse.Namespace) -> int | None:
