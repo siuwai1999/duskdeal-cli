@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "duskdeal-cli"
-version = "0.2.1"
+version = "0.2.2"
 description = "An AI-friendly CLI for discovering discounted and near-expiry food across convenience stores."
 requires-python = ">=3.11"
 dependencies = ["requests>=2.32"]

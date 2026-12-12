@@ -26,10 +26,11 @@ chain：`seven-eleven-tw`、`family-mart-tw`、`all`（預設 all）。
 
 ## 語意陷阱（help 看不到）
 
-- **`search` 的 `total_qty: null` 是「沒查庫存」，不是 0。** `search` 是全台目錄比對，只有參考座標 3 公里內的命中才合併即時庫存；遠方命中的 `total_qty`、`categories`、`updated_at` 皆 null/空，那表示未查詢，不得向使用者說「沒貨」。
+- **`search` 的 `total_qty: null` 是「沒查庫存」，不是 0；`0` 是真的查了、是零。** `search` 是全台目錄比對，只有參考座標 3 公里內的命中才合併即時庫存；遠方命中的 `total_qty`、`categories`、`updated_at` 皆 null/空，那表示未查詢，不得向使用者說「沒貨」。例外：近距離命中若合併查詢成功但不在庫存清單裡，全家上游會省略零庫存門市，故回 `total_qty: 0`、`stock_source: "live"`（id 為目錄 pkeynew），這是已查詢的零庫存，可以說「查過了、目前沒貨」。若合併失敗會有 warning 且維持 null。
 - **7-11 的 `nearby` 只有分類數量，沒有品名。** 要列出商品名稱/價格，必須再對該店跑 `duskdeal store seven-eleven-tw <store_id> --lat .. --lng ..`。全家 `nearby` 即含品名。
 - **折扣時段（Asia/Taipei）**：7-11 i珍食 65折 10:00–17:00 與 20:00–03:00、8折 19:00–19:59，其餘時段 `discount_rate` 與折後價為 `null`（不是猜測值，照實呈現）；全家友善食光 17:00 起釋出、固定 7折（`discount_rate: 0.7`）。
 - **`updated_at` 兩家意義不同**：7-11 是本次查詢的當下時間（台北時間）即「查到的時刻」；全家是上游 `updateDate`（門市資料更新時間）。引用時分開說明。
+- **全家零庫存門市**：門市存在但賣完時，`store family-mart-tw <pkeynew>`（含不給座標時以目錄座標解析）回 `total_qty: 0` 的門市而不是 `store_not_found`；只有目錄真的查無此店才回 not_found。注意裸 `oldPKey`（如之前的 007122）在零庫存時無法由目錄反查，仍可能回 not_found，改用 `search` 回傳的 pkeynew 查詢。
 - **庫存易變**：數量是查詢當下快照，回答時務必提醒使用者「庫存可能已變動，建議前往前再確認」。
 - exit code：0 成功（部分鏈失敗時 exit 仍為 0，該鏈錯誤列在 `warnings`）、1 找不到地址/門市、2 全部已選鏈皆失敗（`upstream_error`，不回傳任何部分結果）。`--limit 0` 為不查上游直接回空結果，exit 0。
 

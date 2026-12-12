@@ -15,7 +15,7 @@ def _version() -> str:
     try:
         return version("duskdeal-cli")
     except PackageNotFoundError:
-        return "0.2.1"
+        return "0.2.2"
 
 
 def build_parser() -> argparse.ArgumentParser:

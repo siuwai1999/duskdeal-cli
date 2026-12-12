@@ -157,6 +157,100 @@ def test_family_search_limit_slices_before_merge_and_enrich(monkeypatch):
     assert "product-222" not in session.requested_codes
 
 
+def test_family_search_zero_stock_near_hit_reports_zero_not_null(monkeypatch):
+    """Upstream omits zero-stock stores: a near directory hit missing
+    from a *successful* nearby merge is queried-and-zero, not null."""
+    from adapters.family_mart_tw import stock as family_stock
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "search_stores",
+        lambda keyword, session=None: [
+            {"store_id": "D1", "name": "全家第一店", "address": "高雄市",
+             "latitude": 22.6251, "longitude": 120.2854, "chain": "family-mart-tw"},
+            {"store_id": "D3", "name": "全家第三店", "address": "高雄市",
+             "latitude": 22.6252, "longitude": 120.2855, "chain": "family-mart-tw"},
+            {"store_id": "D9", "name": "全家台北店", "address": "台北市",
+             "latitude": 25.033, "longitude": 121.565, "chain": "family-mart-tw"},
+        ],
+    )
+    # Nearby payload contains only 第一店; 第三店 is near but omitted
+    # upstream (zero stock), 台北店 is far (never queried for stock).
+    payload = {"code": 1, "data": [TWO_STORES["data"][0]]}
+    hits = family_stock.search_stores(
+        "全家", 22.62477, 120.28468, session=FakeSession(payload)
+    )
+    by_name = {h["name"]: h for h in hits}
+
+    assert by_name["全家第一店"]["total_qty"] == 1  # merged normally
+
+    zero = by_name["全家第三店"]
+    assert zero["total_qty"] == 0
+    assert zero["stock_source"] == "live"
+    assert zero["categories"] == []
+    assert zero["store_id"] == "D3"  # directory id kept (no stock oldPKey)
+
+    far = by_name["全家台北店"]
+    assert far["total_qty"] is None  # far: still "not queried"
+    assert far["stock_source"] is None
+
+
+def test_family_search_merge_failure_keeps_null_and_warns(monkeypatch):
+    """When the nearby merge itself fails, near hits stay null (not
+    zero) and the failure surfaces as a warning."""
+    from adapters.family_mart_tw import stock as family_stock
+    from adapters.family_mart_tw.stock import FamilyMartError
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "search_stores",
+        lambda keyword, session=None: [
+            {"store_id": "D3", "name": "全家第三店", "address": "高雄市",
+             "latitude": 22.6252, "longitude": 120.2855, "chain": "family-mart-tw"},
+        ],
+    )
+
+    def boom(lat, lng, **kw):
+        raise FamilyMartError("upstream down")
+
+    monkeypatch.setattr(family_stock, "nearby_stock", boom)
+    hits = family_stock.search_stores(
+        "第三", 22.62477, 120.28468, session=FakeSession()
+    )
+    assert hits[0]["total_qty"] is None
+    assert hits[0]["stock_source"] is None
+    assert hits.warnings and "merge failed" in hits.warnings[0]
+
+
+def test_family_store_catalog_hit_with_no_stock_returns_zero_store(monkeypatch):
+    """A directory-known store omitted from nearby stock (zero stock)
+    returns a zero-stock store, not None/store_not_found."""
+    from adapters.family_mart_tw import stock as family_stock
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "get_store",
+        lambda store_id, session=None: {
+            "store_id": "033915", "name": "全家第三店",
+            "address": "高雄市鹽埕區第三路1號",
+            "latitude": 22.625015, "longitude": 120.285308,
+            "chain": "family-mart-tw",
+        } if store_id == "033915" else None,
+    )
+    session = FakeSession()  # nearby lists 第一店/第二店 only
+    store = store_stock("033915", 22.62477, 120.28468, session=session)
+    assert store is not None
+    assert store["store_id"] == "033915"
+    assert store["name"] == "全家第三店"
+    assert store["address"] == "高雄市鹽埕區第三路1號"
+    assert store["total_qty"] == 0
+    assert store["categories"] == []
+    assert store["stock_source"] == "live"
+    assert store["discount_rate"] == 0.7
+    # distance relative to the caller's reference, not zero
+    assert store["distance_m"] == family_stock._distance_m(
+        22.62477, 120.28468, 22.625015, 120.285308
+    )
+    assert session.get_calls == []  # no products to price-enrich
+
+
 def test_family_enrichment_uses_short_timeout():
     session = FakeSession(fail_gets=True)
     stores = nearby_stock(22.62477, 120.28468, session=session)

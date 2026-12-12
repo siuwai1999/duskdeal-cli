@@ -146,7 +146,12 @@ def store_stock(
     The catalog directory id (``pkeynew``, as returned by ``search``
     for stores far from the reference point) is also accepted: it is
     resolved through the catalog entry's coordinates + name back to
-    the stock ``oldPKey`` entry.
+    the stock ``oldPKey`` entry.  A catalog-known store that the
+    (successful) stock query omits has zero stock — the upstream
+    omits zero-stock stores — and is returned as a zero-stock store
+    rather than ``None``.  A bare ``oldPKey`` with zero stock cannot
+    be synthesized (the directory carries no oldPKey mapping), so it
+    still returns ``None``; use the ``pkeynew`` id from ``search``.
     """
     # Scan unenriched: nearby payloads may list many stores, but only
     # the matched one (below) pays for price enrichment.
@@ -189,7 +194,35 @@ def store_stock(
                     store["distance_m"] = recomputed
                 enrich_stores([store], latitude, longitude, session=session)
                 return store
+        # The catalog knows this store, and the stock query centered
+        # on it succeeded without listing it: the upstream omits
+        # zero-stock stores, so the store exists with zero stock —
+        # report that instead of a misleading store_not_found.
+        return _zero_stock_store(catalog_hit, latitude, longitude)
     return None
+
+
+def _zero_stock_store(catalog_hit: dict, latitude, longitude) -> dict:
+    """Zero-stock store synthesized from a catalog directory entry."""
+    return {
+        "chain": CHAIN,
+        "store_id": catalog_hit.get("store_id"),
+        "name": catalog_hit.get("name"),
+        "address": catalog_hit.get("address"),
+        "latitude": catalog_hit.get("latitude"),
+        "longitude": catalog_hit.get("longitude"),
+        "distance_m": _distance_m(
+            latitude,
+            longitude,
+            catalog_hit.get("latitude"),
+            catalog_hit.get("longitude"),
+        ),
+        "updated_at": None,
+        "discount_rate": DISCOUNT_RATE,
+        "total_qty": 0,
+        "categories": [],
+        "stock_source": "live",
+    }
 
 
 def _normalize_store(store: dict) -> dict:
@@ -339,6 +372,7 @@ def search_stores(
         if hit.get("distance_m") is not None and hit["distance_m"] <= _SEARCH_MERGE_RADIUS_M
     ]
     warnings: list[str] = []
+    merge_succeeded = False
     if near:
         summary_thread.join()
         if "error" in summary_box:
@@ -350,6 +384,7 @@ def search_stores(
             nearby = []
         else:
             nearby = summary_box.get("result") or []
+            merge_succeeded = True
         stock_by_name = {
             normalize_name(store.get("name") or ""): store for store in nearby
         }
@@ -370,6 +405,20 @@ def search_stores(
             if match.get("distance_m") is not None:
                 hit["distance_m"] = match["distance_m"]
             merged.append(hit)
+        elif merge_succeeded and (
+            hit.get("distance_m") is not None
+            and hit["distance_m"] <= _SEARCH_MERGE_RADIUS_M
+        ):
+            # Near hit, queried, but absent from the nearby list: the
+            # upstream omits zero-stock stores, so this is a queried
+            # zero — distinct from far hits whose stock was never
+            # queried (null fields below).  The directory (pkeynew) id
+            # is kept; store_stock resolves it via the catalog.
+            hit["total_qty"] = 0
+            hit["categories"] = []
+            hit["discount_rate"] = DISCOUNT_RATE
+            hit["stock_source"] = "live"
+            hit["updated_at"] = None
         else:
             hit["total_qty"] = None
             hit["categories"] = []
