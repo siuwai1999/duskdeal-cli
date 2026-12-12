@@ -147,7 +147,7 @@ def test_nearby_address_is_geocoded_and_reported(fake_adapter, monkeypatch, caps
     ]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["query"] == {
-        "lat": 22.6247842, "lng": 120.2847437, "chain": "fake-tw",
+        "lat": 22.62478, "lng": 120.28474, "chain": "fake-tw",
         "address": "高雄市鹽埕區大勇路106號",
     }
     assert data["stores"][0]["query_lat"] == 22.6247842

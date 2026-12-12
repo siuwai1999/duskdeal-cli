@@ -102,6 +102,25 @@ def run(args: argparse.Namespace) -> int:
         if coords is not None:
             args.lat, args.lng = coords
 
+    # Query echo (mirrors nearby/search): the effective reference
+    # point after address resolution, falling back to the adapter's
+    # default coordinates when either coordinate is missing (7-11
+    # defaults both; coordinate-requiring chains error before emit).
+    if args.lat is not None and args.lng is not None:
+        eff_lat, eff_lng = args.lat, args.lng
+    elif getattr(adapter, "default_coordinates", None) is not None:
+        eff_lat, eff_lng = adapter.default_coordinates
+    else:
+        eff_lat, eff_lng = args.lat, args.lng
+    query = {
+        "chain": args.chain,
+        "store_id": args.store_id,
+        "lat": eff_lat,
+        "lng": eff_lng,
+    }
+    if getattr(args, "address", None):
+        query["address"] = args.address
+
     try:
         store, warnings = adapter.store_detail(args.store_id, args.lat, args.lng)
     except MissingCoordinatesError as exc:
@@ -123,7 +142,7 @@ def run(args: argparse.Namespace) -> int:
         return 1
 
     emit(slim_payload(
-        {"command": "store", "store": store, "warnings": warnings},
+        {"command": "store", "query": query, "store": store, "warnings": warnings},
         compact=getattr(args, "compact", True),
         no_pictures=getattr(args, "no_pictures", False),
         pictures=getattr(args, "pictures", False),

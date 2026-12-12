@@ -137,6 +137,9 @@ def test_fake_adapter_store_command(fake_adapter, capsys):
                  "--lat", "25.033", "--lng", "121.565", "--coordinates", "--pictures"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["store"] == FAKE_STORE
+    assert data["query"] == {
+        "chain": "fake-tw", "store_id": "F001", "lat": 25.033, "lng": 121.565,
+    }
 
     # Unknown store -> store_not_found, exit 1.
     assert main(["store", "fake-tw", "NOPE",

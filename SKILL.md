@@ -33,6 +33,7 @@ chain：`seven-eleven-tw`、`family-mart-tw`、`all`（`all` 僅 `nearby`/`searc
 - **全家零庫存門市**：門市存在但賣完時，`store family-mart-tw <pkeynew>`（含不給座標時以目錄座標解析）回 `total_qty: 0` 的門市而不是 `store_not_found`；只有目錄真的查無此店才回 not_found。裸 `oldPKey`（如 007122）在零庫存時靠先前有貨時學到的 id 對應（disk cache，30 天）回零庫存門市；從未記錄過的 oldPKey 則以指定門市查詢取得身分再對目錄解析，同樣回零庫存門市而不是誤報失敗。
 - **`nearby` 只列有即期庫存的門市**（兩家一致，零庫存不佔 `--limit` 名額）。要用門市沒貨、或總量是 0，查該店用 `store`；用 `search` 看近距離命中也是 0（已查詢）不是缺席。
 - **庫存易變**：數量是查詢當下快照，回答時務必提醒使用者「庫存可能已變動，建議前往前再確認」。
+- **輸出外觀（兩家一致）**：`nearby`/`search` 用 `stores` 陣列、`store` 用單數 `store` 物件（設計如此，schema 不變；需要統一處理時把 `store` 包成 `[store]`）。`store` 同樣回 `query`（`chain`/`store_id`/有效參考座標，`--address` 時另含地址與 geocode 後座標）。所有指令在輸出層統一格式：地址 NFKC 正規化為半形、座標四捨五入至小數 5 位（`distance_m` 仍由上游全精度計算）。
 - exit code：0 成功（部分鏈失敗時 exit 仍為 0，該鏈錯誤列在 `warnings`）、1 找不到地址/門市、2 座標不合法，或全部已選鏈皆失敗（後者為 `upstream_error`，不回傳任何部分結果）。`--limit 0` 為不查上游直接回空結果，exit 0。
 
 ## 範例流程

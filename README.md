@@ -53,7 +53,13 @@ only pictures (coordinates still stripped), `--coordinates` keeps
 only coordinates (pictures still stripped), `--coordinates
 --pictures` restores full output, and `--no-pictures` always strips
 pictures. `--no-cache`
-always queries live.
+always queries live. Envelopes differ by design: `nearby`/`search`
+return a `stores` array, `store` a singular `store` object plus a
+`query` echo (chain/store_id/effective reference coordinates,
+including the geocoded point with `--address`). At the output layer
+all commands NFKC-normalize addresses to half-width and round
+coordinates to 5 decimal places (`distance_m` is computed upstream
+at full precision).
 
 Output example:
 

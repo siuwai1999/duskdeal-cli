@@ -142,6 +142,63 @@ def test_input_not_mutated_when_transforming():
     assert payload == snapshot
 
 
+def test_address_normalized_nfkc_in_full_mode():
+    payload = {
+        "address": "高雄市鹽埕區建國四路２６６號",
+        "name": "Fake ２６６ Store",
+    }
+    result = slim_payload(payload)
+    assert result["address"] == "高雄市鹽埕區建國四路266號"
+    # Names are untouched, even with full-width digits.
+    assert result["name"] == "Fake ２６６ Store"
+
+
+def test_address_normalized_under_compact():
+    payload = {
+        "stores": [{
+            "address": "高雄市鹽埕區建國四路２６６號  ",
+            "latitude": 22.6307048797607,
+            "picture_url": "https://example.com/store.jpg",
+        }]
+    }
+    result = slim_payload(payload, compact=True)
+    store = result["stores"][0]
+    assert store["address"] == "高雄市鹽埕區建國四路266號"
+    assert "latitude" not in store
+    assert "picture_url" not in store
+
+
+def test_coordinates_rounded_to_5dp_including_query():
+    payload = {
+        "latitude": 22.6307048797607,
+        "longitude": 120.283317565918,
+        "query": {"lat": 22.6307048797607, "lng": 120.283317565918},
+    }
+    result = slim_payload(payload)
+    assert result["latitude"] == 22.6307
+    assert result["longitude"] == 120.28332
+    assert result["query"] == {"lat": 22.6307, "lng": 120.28332}
+    # Booleans are not coordinates.
+    assert slim_payload({"latitude": True})["latitude"] is True
+
+
+def test_none_and_nonstring_address_unchanged():
+    payload = {"address": None, "stores": [{"address": 123, "name": None}]}
+    assert slim_payload(payload) == payload
+
+
+def test_normalization_does_not_mutate_input():
+    payload = {
+        "address": "高雄市鹽埕區建國四路２６６號",
+        "latitude": 22.6307048797607,
+        "query": {"address": "高雄市鹽埕區建國四路２６６號", "lat": 22.6307048797607},
+    }
+    snapshot = copy.deepcopy(payload)
+    slim_payload(payload)
+    slim_payload(payload, compact=True, coordinates=True, pictures=True)
+    assert payload == snapshot
+
+
 @pytest.mark.parametrize(
     "argv",
     [

@@ -1,6 +1,6 @@
-"""Payload slimming for token-sensitive output.
+"""Output finalization: payload slimming + value normalization.
 
-Pure stdlib recursive stripping: ``picture_url`` values (long URLs) are
+Pure stdlib recursive processing: ``picture_url`` values (long URLs) are
 pure token cost for AI consumers, and coordinates are redundant once a
 store has been located.  Semantics:
 
@@ -10,11 +10,22 @@ store has been located.  Semantics:
   ``compact`` is full output.
 - ``no_pictures`` strips pictures only, and wins over ``pictures``.
 
-When nothing is stripped the payload is returned unchanged; when
-stripping, a new structure is built so the input is never mutated.
+Normalization always applies (even when nothing is stripped), so the
+same store renders identically across commands/chains: ``address``
+strings are NFKC-normalized (full-width -> half-width, whitespace
+collapsed) and ``latitude``/``longitude``/``lat``/``lng`` numbers are
+rounded to 5 decimal places, at any nesting level.  Nothing else
+changes (names, for example, are untouched).  A new structure is
+built so the input is never mutated.
 """
 
 from __future__ import annotations
+
+import re
+import unicodedata
+
+_COORD_KEYS = {"latitude", "longitude", "lat", "lng"}
+_WHITESPACE = re.compile(r"\s+")
 
 
 def slim_payload(
@@ -27,8 +38,6 @@ def slim_payload(
 ) -> dict:
     strip_coordinates = compact and not coordinates
     strip_pictures = no_pictures or (compact and not pictures)
-    if not strip_coordinates and not strip_pictures:
-        return payload
 
     remove: set[str] = set()
     if strip_pictures:
@@ -36,17 +45,29 @@ def slim_payload(
     if strip_coordinates:
         remove.update({"latitude", "longitude"})
 
-    def _strip(value):
+    def _process(value):
         if isinstance(value, dict):
-            return {
-                key: _strip(item)
-                for key, item in value.items()
-                if key not in remove
-            }
+            processed = {}
+            for key, item in value.items():
+                if key in remove:
+                    continue
+                if key == "address" and isinstance(item, str):
+                    processed[key] = _WHITESPACE.sub(
+                        " ", unicodedata.normalize("NFKC", item)
+                    ).strip()
+                elif (
+                    key in _COORD_KEYS
+                    and isinstance(item, (int, float))
+                    and not isinstance(item, bool)
+                ):
+                    processed[key] = round(float(item), 5)
+                else:
+                    processed[key] = _process(item)
+            return processed
         if isinstance(value, list):
-            return [_strip(item) for item in value]
+            return [_process(item) for item in value]
         if isinstance(value, tuple):
-            return tuple(_strip(item) for item in value)
+            return tuple(_process(item) for item in value)
         return value
 
-    return _strip(payload)
+    return _process(payload)
