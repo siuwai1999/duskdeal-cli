@@ -406,6 +406,9 @@ def test_nearby_live_normalizes_without_cf_worker(monkeypatch):
     assert store["address"] is None
     assert store["latitude"] is None
     assert store["discount_rate"] == 0.65
+    # Stock payloads carry no timestamp: updated_at is retrieval time (Taipei).
+    assert isinstance(store["updated_at"], str)
+    assert store["updated_at"].endswith("+08:00")
     assert store["stock_source"] == "live"
     assert store["total_qty"] == 3  # store RemainingQty, not the category sum
     assert store["distance_m"] == 42
@@ -557,6 +560,53 @@ def test_enrich_products_uses_time_based_discount(monkeypatch):
     )
     assert products2[0]["price"] == 79
     assert products2[0]["discounted_price"] is None
+
+
+def test_fill_store_info_enriches_address_coords_phone(monkeypatch):
+    """Stock payloads lack address/phone/coords; _fill_store_info must
+    fill them from the official store-search + e-map sources."""
+    monkeypatch.setattr(
+        stock, "stores_by_keyword",
+        lambda store_id, **kw: [{
+            "store_id": "262400", "name": "鹽埕",
+            "address": "高雄市鹽埕區大仁路137號",
+            "latitude": 22.62598, "longitude": 120.283281,
+            "phone": None, "chain": "seven-eleven-tw",
+        }],
+    )
+    monkeypatch.setattr(
+        stock, "_phone_by_store_id",
+        lambda address, store_id, http, timeout, cache: "(07)5320626",
+    )
+
+    stores = [{
+        "chain": "seven-eleven-tw", "store_id": "262400", "name": "鹽埕",
+        "address": None, "phone": None, "latitude": None, "longitude": None,
+        "distance_m": None, "categories": [],
+    }]
+    stock._fill_store_info(stores, 22.6247842, 120.2847437, http=object(), timeout=20)
+
+    enriched = stores[0]
+    assert enriched["address"] == "高雄市鹽埕區大仁路137號"
+    assert enriched["latitude"] == 22.62598
+    assert enriched["longitude"] == 120.283281
+    assert enriched["phone"] == "(07)5320626"
+    assert enriched["distance_m"] is not None and enriched["distance_m"] < 1000
+
+
+def test_parse_emap_tel_by_id():
+    text = (
+        "<GeoPosition><POIID>262400</POIID><POIName>鹽埕</POIName>"
+        "<Telno>(07)5320626</Telno></GeoPosition>"
+        "<GeoPosition><POIID>960029</POIID><Telno>(07)5329630</Telno></GeoPosition>"
+        "<GeoPosition><POIID>000000</POIID></GeoPosition>"
+    )
+    assert stock._parse_emap_tel_by_id(text) == {
+        "262400": "(07)5320626",
+        "960029": "(07)5329630",
+    }
+    assert stock._city_town_from_address("高雄市鹽埕區大仁路137號") == ("高雄市", "鹽埕區")
+    assert stock._city_town_from_address("大仁路137號") is None
 
 
 def test_live_401_reexchanges_when_refresh_fails(monkeypatch):

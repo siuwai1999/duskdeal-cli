@@ -17,6 +17,9 @@ official freshfoods feed directly (see
 from __future__ import annotations
 
 import math
+import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -28,6 +31,10 @@ UPSTREAM_BASE_URL = "https://lovefood.openpoint.com.tw/LoveFood/api"
 NEARBY_STORE_LIST_PATH = "Search/FrontendStoreItemStock/GetNearbyStoreList"
 STORE_DETAIL_PATH = "Search/FrontendStoreItemStock/GetStoreDetail"
 STORE_BY_ADDRESS_PATH = "Master/FrontendStore/GetStoreByAddress"
+# Official 7-ELEVEN store locator (e-map); used only for phone
+# numbers, which neither stock nor store-search payloads carry.
+EMAP_URL = "https://emap.pcsc.com.tw/EMapSDK.aspx"
+TAIPEI = ZoneInfo("Asia/Taipei")
 
 DEFAULT_TIMEOUT = 20
 # i珍食 discount is time-based, not a constant: 65折 10:00-17:00 and
@@ -49,6 +56,12 @@ _HEADERS = {
     "Accept": "application/json",
     "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
     "Content-Type": "application/json",
+}
+
+_EMAP_HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Referer": "https://emap.pcsc.com.tw/emap.aspx",
+    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
 }
 
 
@@ -271,6 +284,93 @@ def _post_live(path: str, body: dict, http, timeout: float, params: dict | None 
     return payload
 
 
+def _fill_store_info(stores: list[dict], latitude, longitude, http, timeout) -> None:
+    """Fill address/coords/phone from official online sources, fail-soft.
+
+    Stock payloads carry only StoreNo/StoreName/Distance/RemainingQty/
+    IsOperateTime/CategoryStockItems.  Address + coordinates come from
+    ``GetStoreByAddress`` queried by store number; phone numbers come
+    from the official 7-ELEVEN e-map (``emap.pcsc.com.tw``) by
+    city/town extracted from that address (cached per town).  Any
+    failure leaves the ``None`` values untouched.
+    """
+    phone_cache: dict[tuple[str, str], dict[str, str]] = {}
+    for store in stores:
+        if (
+            store.get("address") is None
+            or store.get("latitude") is None
+            or store.get("longitude") is None
+        ):
+            try:
+                found = stores_by_keyword(
+                    store["store_id"], timeout=timeout, session=http
+                )
+            except Exception:
+                found = []
+            match = next(
+                (s for s in found if s.get("store_id") == store["store_id"]), None
+            )
+            if match is not None:
+                for field in ("address", "latitude", "longitude", "phone"):
+                    if store.get(field) is None and match.get(field) is not None:
+                        store[field] = match[field]
+        if store.get("distance_m") is None and store.get("latitude") is not None:
+            store["distance_m"] = _distance_m(
+                latitude, longitude, store.get("latitude"), store.get("longitude")
+            )
+        if not store.get("phone") and store.get("address"):
+            phone = _phone_by_store_id(
+                store["address"], store["store_id"], http, timeout, phone_cache
+            )
+            if phone:
+                store["phone"] = phone
+
+
+def _city_town_from_address(address: str) -> tuple[str, str] | None:
+    """(city, town) from a leading ``XX市YY區``-style address, or None."""
+    match = re.match(r"^\s*(.+?(?:市|縣))(.+?(?:區|鄉|鎮|市))", address or "")
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def _parse_emap_tel_by_id(text: str) -> dict[str, str]:
+    """POIID -> Telno from an e-map SearchStore XML-ish response."""
+    result: dict[str, str] = {}
+    for block in (text or "").split("<GeoPosition>")[1:]:
+        def tag(name: str) -> str:
+            found = re.search(rf"<{name}>(.*?)</{name}>", block, re.S)
+            return found.group(1).strip() if found else ""
+
+        serial, tel = tag("POIID"), tag("Telno")
+        if serial and tel:
+            result[serial] = tel
+    return result
+
+
+def _emap_tel_by_id_for_town(city: str, town: str, http, timeout) -> dict[str, str]:
+    try:
+        response = http.post(
+            EMAP_URL,
+            data=f"commandid=SearchStore&city={city}&town={town}",
+            headers=_EMAP_HEADERS,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        return _parse_emap_tel_by_id(response.text)
+    except Exception:
+        return {}
+
+
+def _phone_by_store_id(address, store_id, http, timeout, cache) -> str | None:
+    parsed = _city_town_from_address(address)
+    if parsed is None:
+        return None
+    if parsed not in cache:
+        cache[parsed] = _emap_tel_by_id_for_town(parsed[0], parsed[1], http, timeout)
+    return cache[parsed].get(str(store_id))
+
+
 def _enrich_store_prices(stores: list[dict], http) -> None:
     """Best-effort direct price lookup; never fails the stock query."""
     products = [
@@ -309,6 +409,7 @@ def _nearby_stock_live(latitude, longitude, http, timeout) -> list[dict]:
         for item in items
         if isinstance(item, dict)
     ]
+    _fill_store_info(stores, latitude, longitude, http, timeout)
     stores.sort(
         key=lambda s: s["distance_m"] if s["distance_m"] is not None else float("inf")
     )
@@ -341,6 +442,7 @@ def _store_stock_live(store_id, latitude, longitude, http, timeout) -> dict:
         raise SevenElevenError(
             f"7-ELEVEN store detail returned store {store['store_id']}, expected {store_id}"
         )
+    _fill_store_info([store], latitude, longitude, http, timeout)
     _enrich_store_prices([store], http)
     return store
 
@@ -350,9 +452,10 @@ def _normalize_live_store(item: dict, latitude, longitude, discount_rate) -> dic
 
     The store-level ``RemainingQty`` is authoritative for ``total_qty``
     (category/item counts are not summed into it), matching how
-    Friendly-Cat's frontend reads these responses.  Address/phone/
-    coordinates come from the live payload when present (the stock
-    endpoints often omit them; they are then ``None``).
+    Friendly-Cat's frontend reads these responses.  The stock
+    payloads carry no address/phone/coords/timestamp at all; those
+    are filled in afterwards by ``_fill_store_info`` (official
+    online sources) and ``updated_at`` is the retrieval time.
     """
     store_id = str(item.get("StoreNo") or "")
     categories = _normalize_live_categories(item.get("CategoryStockItems"))
@@ -377,7 +480,9 @@ def _normalize_live_store(item: dict, latitude, longitude, discount_rate) -> dic
         "latitude": store_latitude,
         "longitude": store_longitude,
         "distance_m": distance_m,
-        "updated_at": None,
+        # Stock payloads carry no timestamp; report retrieval time
+        # (Asia/Taipei) as the as-of time of this live snapshot.
+        "updated_at": datetime.now(TAIPEI).isoformat(timespec="seconds"),
         "discount_rate": discount_rate,
         "total_qty": int(total_qty),
         "categories": categories,
