@@ -6,6 +6,7 @@ import argparse
 import sys
 from importlib.metadata import PackageNotFoundError, version
 
+from adapters import cache as disk_cache
 from cli import doctor, nearby, search, setup_cmd, store
 from output.json import emit_error
 
@@ -14,7 +15,7 @@ def _version() -> str:
     try:
         return version("duskdeal-cli")
     except PackageNotFoundError:
-        return "0.1.0"
+        return "0.2.0"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -36,6 +37,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # ``--no-cache`` (nearby/search/store) disables the disk cache for
+    # this invocation only; the previous state is restored afterwards
+    # so embedded callers running several commands stay consistent.
+    if getattr(args, "no_cache", False):
+        with disk_cache.force_disabled():
+            return _dispatch(args)
+    return _dispatch(args)
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     try:
         return args.func(args)
     except NotImplementedError as exc:

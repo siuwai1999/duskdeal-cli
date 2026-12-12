@@ -63,6 +63,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "--no-pictures", action="store_true",
         help="strip picture_url fields",
     )
+    parser.add_argument(
+        "--no-cache", action="store_true",
+        help="disable the on-disk cache for this run (always query live)",
+    )
     parser.set_defaults(func=run)
 
 
@@ -111,9 +115,18 @@ def run(args: argparse.Namespace) -> int:
         if args.chain == "all"
         else [registry.get(args.chain)]
     )
+    # Two-stage enrichment: with several chains and a limit, each
+    # chain first returns unenriched summaries capped at ``limit``;
+    # after the cross-chain merge/slice below, only the winning stores
+    # pay for address/price enrichment (the rest would be discarded).
+    two_stage = args.limit is not None and len(selected) > 1
+
     def fetch(adapter):
         try:
-            return adapter.nearby(args.lat, args.lng, limit=args.limit), None
+            return adapter.nearby(
+                args.lat, args.lng,
+                limit=args.limit, enrich=not two_stage,
+            ), None
         except AdapterError as exc:
             return None, exc
 
@@ -147,6 +160,20 @@ def run(args: argparse.Namespace) -> int:
 
     if args.limit is not None:
         stores = stores[: args.limit]
+
+    if two_stage and stores:
+        by_chain: dict[str, list[dict]] = {}
+        for store in stores:
+            by_chain.setdefault(store.get("chain") or "", []).append(store)
+        adapters_by_chain = {a.chain: a for a in selected}
+        for chain, group in by_chain.items():
+            adapter = adapters_by_chain.get(chain)
+            if adapter is None:
+                continue
+            try:
+                adapter.enrich_stores(group, args.lat, args.lng)
+            except Exception as exc:  # enrichment is fail-soft per chain
+                warnings.append(f"{adapter.display_name} enrichment failed: {exc}")
 
     emit(slim_payload({
         "command": "nearby",

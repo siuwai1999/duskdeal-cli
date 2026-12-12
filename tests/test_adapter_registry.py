@@ -161,6 +161,7 @@ def test_nearby_all_limit_applies_after_distance_sort(capsys):
     """--chain all --limit N must return the N nearest overall, not
     the first chain's stores in concatenation order."""
     registry.reset_registry()
+    registry._REGISTRY = {}  # isolate from auto-discovered real adapters
 
     def make_module(chain, distances):
         return types.SimpleNamespace(

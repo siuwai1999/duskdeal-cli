@@ -9,8 +9,10 @@ import sys
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+from adapters import cache as disk_cache
 from adapters import registry
 from adapters.seven_eleven_tw import auth
+from cli.geocode import InvalidCoordinatesError, validate_lat_lng
 from output.json import emit
 
 
@@ -18,7 +20,7 @@ def _version() -> str:
     try:
         return version("duskdeal-cli")
     except PackageNotFoundError:
-        return "0.1.0"
+        return "0.2.0"
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -72,6 +74,20 @@ def run(args: argparse.Namespace) -> int:
     else:
         check("broker", "warn", "disabled via DUSKDEAL_711_TOKEN_URL")
 
+    cache_status = disk_cache.cache_status()
+    if cache_status["enabled"]:
+        check(
+            "cache",
+            "ok",
+            f"{cache_status['dir']} ({len(cache_status['entries'])} entries)",
+        )
+    else:
+        check(
+            "cache",
+            "warn",
+            f"disabled via DUSKDEAL_NO_CACHE; dir: {cache_status['dir']}",
+        )
+
     if auth.credential_status()["live_ready"]:
         check("credentials", "ok", "live_ready")
     else:
@@ -98,18 +114,32 @@ def run(args: argparse.Namespace) -> int:
     if getattr(args, "live", False):
         lat = getattr(args, "lat", 25.033)
         lng = getattr(args, "lng", 121.565)
-        adapters = registry.all_adapters()
-        succeeded = 0
-        for adapter in adapters:
-            try:
-                adapter.nearby(lat, lng, limit=1)
-                succeeded += 1
-            except Exception:
-                continue
-        if succeeded >= 1:
-            check("live", "ok", f"{succeeded}/{len(adapters)} adapters responded")
+        try:
+            validate_lat_lng(lat, lng)
+        except InvalidCoordinatesError as exc:
+            check("live", "fail", f"invalid coordinates: {exc}")
         else:
-            check("live", "fail", f"0/{len(adapters)} adapters responded")
+            adapters = registry.all_adapters()
+            succeeded = 0
+            for adapter in adapters:
+                try:
+                    adapter.nearby(lat, lng, limit=1)
+                    succeeded += 1
+                except Exception:
+                    continue
+            if adapters and succeeded == len(adapters):
+                check(
+                    "live", "ok", f"{succeeded}/{len(adapters)} adapters responded"
+                )
+            elif succeeded == 0:
+                check("live", "fail", f"0/{len(adapters)} adapters responded")
+            else:
+                check(
+                    "live",
+                    "fail",
+                    f"{succeeded}/{len(adapters)} adapters responded "
+                    "(all must respond)",
+                )
 
     ok = all(c["status"] != "fail" for c in checks)
     emit({"command": "doctor", "ok": ok, "checks": checks})

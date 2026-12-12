@@ -1,6 +1,6 @@
 ---
 name: duskdeal
-description: 使用 duskdeal CLI 查台灣超商即期折價與庫存。當使用者問「附近有什麼折價／i珍食／友善食光」、「哪間 7-11／全家有便宜的東西」、想找門市門市名／地址或單店明細時，用這個 skill 透過 shell 執行 `duskdeal` 指令並解讀其 JSON 輸出。
+description: 使用 duskdeal CLI 查台灣超商即期折價與庫存。當使用者問「附近有什麼折價／i珍食／友善食光」、「哪間 7-11／全家有便宜的東西」、想找門市名／地址或單店明細時，用這個 skill 透過 shell 執行 `duskdeal` 指令並解讀其 JSON 輸出。
 ---
 
 # duskdeal：超商折價查詢 CLI
@@ -22,6 +22,7 @@ chain：`seven-eleven-tw`、`family-mart-tw`、`all`（預設 all）。
 - 一律加 `--limit`：`nearby` 建議 5、`search` 建議 5–10。`nearby` 預設不限制筆數，一次可回幾十家門市，非常燒 token。
 - AI 讀取時一律加 `--compact`（移除 `picture_url` 與經緯度）；只需去圖時用 `--no-pictures`。`picture_url` 對文字回答無用。
 - 先 `--limit 5` 粗查，有興趣再對該門市跑 `store` 看品名，不要一次展開所有門市明細。
+- 目錄／價格／geocode 等慢變資料有磁碟快取（`~/.cache/duskdeal/`，`doctor` 可看狀態），重複查詢會快很多；要強制即時資料時加 `--no-cache`。即時庫存數量永遠是現查，不會被快取。
 
 ## 語意陷阱（help 看不到）
 
@@ -30,7 +31,7 @@ chain：`seven-eleven-tw`、`family-mart-tw`、`all`（預設 all）。
 - **折扣時段（Asia/Taipei）**：7-11 i珍食 65折 10:00–17:00 與 20:00–03:00、8折 19:00–19:59，其餘時段 `discount_rate` 與折後價為 `null`（不是猜測值，照實呈現）；全家友善食光 17:00 起釋出、固定 7折（`discount_rate: 0.7`）。
 - **`updated_at` 兩家意義不同**：7-11 是本次查詢的當下時間（台北時間）即「查到的時刻」；全家是上游 `updateDate`（門市資料更新時間）。引用時分開說明。
 - **庫存易變**：數量是查詢當下快照，回答時務必提醒使用者「庫存可能已變動，建議前往前再確認」。
-- exit code：0 成功（含部分門市警告在 `warnings`）、1 找不到地址/門市、2 上游錯誤（`upstream_error`，已查到的部分結果不會回傳）。`--limit 0` 為不查上游直接回空結果，exit 0。
+- exit code：0 成功（部分鏈失敗時 exit 仍為 0，該鏈錯誤列在 `warnings`）、1 找不到地址/門市、2 全部已選鏈皆失敗（`upstream_error`，不回傳任何部分結果）。`--limit 0` 為不查上游直接回空結果，exit 0。
 
 ## 範例流程
 

@@ -13,7 +13,10 @@ Every chain lives in its own subpackage ``adapters/<name>/``:
   only a thin, chain-agnostic facade over ``Adapter.catalog_*``.
 
 Required (stock):
-    ``nearby_stock(latitude, longitude) -> list[dict]``
+    ``nearby_stock(latitude, longitude, limit=None, enrich=True)``
+        ``limit`` slices nearest-first before enrichment;
+        ``enrich=False`` skips optional address/price enrichment
+        (bare summaries for cross-chain merge-then-enrich flows)
     ``store_stock(store_id, latitude, longitude) -> dict | None``
     An error class subclassing :class:`AdapterError` (so the CLI can
     catch upstream failures without knowing each chain's type).
@@ -26,9 +29,15 @@ Optional stock attributes:
     ``REQUIRES_COORDINATES``    store lookup needs --lat/--lng
     ``DEFAULT_COORDINATES``     (lat, lng) used when store lookup is
                                 called without coordinates
-    ``search_stores(keyword, latitude, longitude) -> list[dict]``
+    ``search_stores(keyword, latitude, longitude, limit=None)``
                                 non-default keyword search (default:
-                                ``nearby_stock`` filtered by keyword)
+                                ``nearby_stock`` filtered by keyword);
+                                ``limit`` slices directory hits by
+                                distance before stock merging
+    ``enrich_stores(stores, latitude, longitude)``
+                                fill address/price fields on fetched
+                                summaries in place (second phase of
+                                two-stage nearby)
     ``nearby_with_warnings(lat, lng) -> (stores, warnings)``
                                 encapsulates chain-specific policy
     ``store_with_warnings(store_id, lat, lng) -> (store|None, warnings)``
@@ -54,6 +63,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import inspect
 import unicodedata
 from dataclasses import dataclass
 from types import ModuleType
@@ -85,6 +95,40 @@ def normalize_name(name: str) -> str:
         for c in unicodedata.normalize("NFKC", name or "").lower()
         if not c.isspace() and not unicodedata.category(c).startswith("P")
     )
+
+
+def _accepts(fn: Callable, name: str) -> bool:
+    """True when ``fn`` can be called with keyword ``name``.
+
+    Lets the descriptor forward new optional keywords (``limit``,
+    ``enrich``) only to adapters/fakes that declare them (or accept
+    ``**kwargs``), keeping older stock modules working unchanged.
+    """
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return True
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _call_nearby_stock(stock: Any, latitude: float, longitude: float, limit, enrich) -> list[dict]:
+    kwargs: dict[str, Any] = {}
+    if _accepts(stock.nearby_stock, "limit"):
+        kwargs["limit"] = limit
+    if _accepts(stock.nearby_stock, "enrich"):
+        kwargs["enrich"] = enrich
+    return stock.nearby_stock(latitude, longitude, **kwargs)
+
+
+def _flatten_products(stores: list[dict]) -> list[dict]:
+    products: list[dict] = []
+    for store in stores or []:
+        for category in store.get("categories") or []:
+            for subcategory in category.get("subcategories") or []:
+                products.extend(subcategory.get("products") or [])
+    return products
 
 
 def _catalog_module_for(stock: ModuleType | Any) -> Any | None:
@@ -119,23 +163,91 @@ class Adapter:
     stock: ModuleType | Any  # module (or module-like object in tests)
     requires_coordinates: bool = False
     default_coordinates: tuple[float, float] | None = None
+    catalog_module: Any | None = None
 
     # -- stock queries -------------------------------------------------
 
     def nearby(
-        self, latitude: float, longitude: float, limit: int | None = None
+        self,
+        latitude: float,
+        longitude: float,
+        limit: int | None = None,
+        enrich: bool = True,
     ) -> tuple[list[dict], list[str]]:
         """Return ``(stores, warnings)``; raises :class:`AdapterError`.
 
         ``limit`` is forwarded to the stock query so adapters can
         slice to the nearest stores *before* per-store enrichment
         (address/price lookups), instead of enriching everything and
-        discarding most of it.
+        discarding most of it.  ``enrich=False`` asks for bare
+        summaries (no optional enrichment) so the caller can merge
+        across chains, slice to the global limit, and enrich only the
+        winners via :meth:`enrich_stores`.
         """
         hook: Callable | None = getattr(self.stock, "nearby_with_warnings", None)
         if hook is not None:
-            return hook(latitude, longitude)
-        return self.stock.nearby_stock(latitude, longitude, limit=limit), []
+            kwargs: dict[str, Any] = {}
+            if _accepts(hook, "limit"):
+                kwargs["limit"] = limit
+            if _accepts(hook, "enrich"):
+                kwargs["enrich"] = enrich
+            stores, warnings = hook(latitude, longitude, **kwargs)
+            if limit is not None:
+                stores = sorted(
+                    stores,
+                    key=lambda s: s.get("distance_m")
+                    if isinstance(s.get("distance_m"), (int, float))
+                    else float("inf"),
+                )[:limit]
+            return stores, warnings
+        return _call_nearby_stock(self.stock, latitude, longitude, limit, enrich), []
+
+    def enrich_stores(
+        self,
+        stores: list[dict],
+        latitude: float | None = None,
+        longitude: float | None = None,
+    ) -> None:
+        """Fill optional address/price fields on fetched summaries.
+
+        Delegates to the stock module's ``enrich_stores`` hook when
+        present; otherwise falls back to the catalog's product-level
+        ``enrich_products``.  Adapters with neither are a no-op (their
+        summaries are already complete).  Fail-soft is the hook's
+        responsibility (real adapters never raise from enrichment).
+        """
+        if not stores:
+            return
+        hook = getattr(self.stock, "enrich_stores", None)
+        if callable(hook):
+            try:
+                params = inspect.signature(hook).parameters
+                positional = [
+                    p for p in params.values()
+                    if p.kind in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    )
+                ]
+                variadic = any(
+                    p.kind is inspect.Parameter.VAR_POSITIONAL
+                    for p in params.values()
+                )
+            except (TypeError, ValueError):  # pragma: no cover - defensive
+                positional, variadic = [None, None, None], True  # type: ignore[assignment]
+            if variadic or len(positional) >= 3:
+                hook(stores, latitude, longitude)
+            elif len(positional) == 2:
+                hook(stores, latitude)
+            else:
+                hook(stores)
+            return
+        catalog = self.catalog
+        enrich_products = getattr(catalog, "enrich_products", None) if catalog else None
+        if callable(enrich_products):
+            products = _flatten_products(stores)
+            if products:
+                enrich_products(products)
 
     def store_detail(
         self,
@@ -144,37 +256,85 @@ class Adapter:
         longitude: float | None,
     ) -> tuple[dict | None, list[str]]:
         """Return ``(store, warnings)``; raises :class:`AdapterError`."""
+        warnings: list[str] = []
+
+        # Without caller coordinates, resolve them from the catalog
+        # directory first (e.g. a FamilyMart ``pkeynew`` id carries
+        # coordinates in the catalog): this runs before any
+        # ``store_with_warnings`` hook so hook-based chains benefit
+        # too.  A catalog miss/failure leaves the coordinates as-is
+        # for the default-coordinates / hook / missing-coordinates
+        # handling downstream.
+        if latitude is None or longitude is None:
+            try:
+                catalog_hit = self.catalog_get_store(store_id)
+            except Exception:
+                catalog_hit = None
+            if (
+                isinstance(catalog_hit, dict)
+                and catalog_hit.get("latitude") is not None
+                and catalog_hit.get("longitude") is not None
+            ):
+                latitude = catalog_hit["latitude"]
+                longitude = catalog_hit["longitude"]
+                warnings.append(
+                    f"{self.display_name}: using catalog coordinates for store lookup"
+                )
+
         hook: Callable | None = getattr(self.stock, "store_with_warnings", None)
         if hook is not None:
-            return hook(store_id, latitude, longitude)
+            store, hook_warnings = hook(store_id, latitude, longitude)
+            return store, [*warnings, *hook_warnings]
 
-        warnings: list[str] = []
         if latitude is None or longitude is None:
-            if self.requires_coordinates:
-                raise MissingCoordinatesError(
-                    f"{self.chain} store lookup needs --lat and --lng near the store"
-                )
             if self.default_coordinates is not None:
                 latitude, longitude = self.default_coordinates
                 warnings.append(
                     f"{self.display_name}: using default coordinates for store lookup"
                 )
+            elif self.requires_coordinates:
+                raise MissingCoordinatesError(
+                    f"{self.chain} store lookup needs --lat and --lng near the store"
+                )
         store = self.stock.store_stock(store_id, latitude, longitude)
         return store, warnings
 
-    def search(self, keyword: str, latitude: float, longitude: float) -> list[dict]:
-        """Keyword search over stores; default is nearby + name/address filter."""
+    def search(
+        self,
+        keyword: str,
+        latitude: float,
+        longitude: float,
+        limit: int | None = None,
+    ) -> list[dict]:
+        """Keyword search over stores; default is nearby + name/address filter.
+
+        ``limit`` is forwarded to search hooks so they can slice hits
+        by distance before merging/enriching stock.  The default path
+        fetches unenriched summaries, filters by keyword, slices to
+        ``limit``, and enriches only the survivors.
+        """
         hook: Callable | None = getattr(self.stock, "search_stores", None)
         if hook is not None:
-            return hook(keyword, latitude, longitude)
+            kwargs = {"limit": limit} if _accepts(hook, "limit") else {}
+            return hook(keyword, latitude, longitude, **kwargs)
 
         keyword_lower = keyword.lower()
         result = []
-        for store in self.stock.nearby_stock(latitude, longitude):
+        for store in _call_nearby_stock(
+            self.stock, latitude, longitude, limit=None, enrich=False
+        ):
             name = store.get("name") or ""
             address = store.get("address") or ""
             if keyword_lower in name.lower() or keyword_lower in address.lower():
                 result.append(store)
+        result.sort(
+            key=lambda s: s.get("distance_m")
+            if isinstance(s.get("distance_m"), (int, float))
+            else float("inf")
+        )
+        if limit is not None:
+            result = result[:limit]
+        self.enrich_stores(result, latitude, longitude)
         return result
 
     # -- catalog (implemented online in the adapter's catalog.py)--------
@@ -182,6 +342,8 @@ class Adapter:
     @property
     def catalog(self) -> Any | None:
         """The adapter's catalog module(-like object), if any."""
+        if self.catalog_module is not None:
+            return self.catalog_module
         return _catalog_module_for(self.stock)
 
     def _catalog_call(self, name: str, *args: Any) -> Any:

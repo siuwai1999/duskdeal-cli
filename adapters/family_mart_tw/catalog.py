@@ -29,19 +29,31 @@ branching for this chain, so ``DISCOUNT_RATE`` below is a constant
 from __future__ import annotations
 
 import math
+import os
 import re
+import subprocess
+import sys
 import time
 from typing import Any, Iterable
 
-import requests
-
+from adapters import cache as disk_cache
 from adapters.base import normalize_name
+from adapters.http_client import http_client
 
 SEARCH_URL = "https://app3.family.com.tw/api/familysearch/GetRetailSearchV2"
 STORES_URL = "https://family.map.com.tw/famiport/api/dropdownlist/Select_StoreName"
 DISCOUNT_RATE = 0.7
 _BATCH_SIZE = 50
-_STORES_CACHE_TTL = 3600.0
+_STORES_CACHE_TTL = 3600.0  # in-process (within one CLI invocation)
+_STORES_DISK_TTL = 24 * 3600.0  # on-disk, across invocations
+# Past the TTL but within this grace the stale directory is served
+# immediately while a detached refresher updates it for the next run
+# (the directory changes slowly; a 12s refresh must not stall a CLI
+# invocation once a day).  Beyond the grace, refresh synchronously.
+_STORES_STALE_GRACE = 7 * 24 * 3600.0
+_STORES_REFRESH_LOCK_TTL = 600.0  # a live refresher holds the lock at most this long
+_STORES_CACHE_NAMESPACE = "family-stores"
+_ENRICH_TIMEOUT = 5.0  # optional price enrichment deadline (per request/budget)
 
 _HEADERS = {
     "Accept": "application/json",
@@ -74,28 +86,112 @@ def _normalize_store(raw: dict) -> dict:
     }
 
 
-def _fetch_all_stores(session: Any = None) -> list[dict]:
+def _disk_stores_with_age() -> tuple[list[dict], float] | None:
+    """Directory payload from disk (any age) plus its age in seconds."""
+    entry = disk_cache.read_entry("all", _STORES_CACHE_NAMESPACE)
+    if entry is None:
+        return None
+    payload, fetched_at = entry
+    if not isinstance(payload, list):
+        return None
+    stores = [dict(s) for s in payload if isinstance(s, dict)]
+    if not stores:
+        return None
+    return stores, max(0.0, time.time() - fetched_at)
+
+
+def _disk_stores() -> list[dict] | None:
+    """Directory payload from disk (any age), or None."""
+    aged = _disk_stores_with_age()
+    return aged[0] if aged else None
+
+
+def _refresh_lock_path():
+    return disk_cache.cache_dir() / "family-stores-refresh.lock"
+
+
+def _refresh_in_flight() -> bool:
+    """True when a background refresher recently took the lock."""
+    try:
+        age = time.time() - _refresh_lock_path().stat().st_mtime
+    except OSError:
+        return False
+    return age < _STORES_REFRESH_LOCK_TTL
+
+
+def _spawn_background_refresh() -> bool:
+    """Spawn the detached directory refresher; True when handled.
+
+    Returns True when a refresher is already running or a new one was
+    started — either way the caller should serve the stale directory
+    now.  False (spawn failed) tells the caller to refresh
+    synchronously instead.  Fail-soft: never raises.
+    """
+    if _refresh_in_flight():
+        return True
+    try:
+        kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "posix":
+            kwargs["start_new_session"] = True
+        elif hasattr(subprocess, "DETACHED_PROCESS"):  # Windows
+            kwargs["creationflags"] = subprocess.DETACHED_PROCESS  # type: ignore[attr-defined]
+        subprocess.Popen(
+            [sys.executable, "-m", "adapters.family_mart_tw.refresh_stores"],
+            **kwargs,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _fetch_all_stores(session: Any = None, *, _force_refresh: bool = False) -> list[dict]:
     global _stores_cache
     now = time.monotonic()
     if _stores_cache is not None and now - _stores_cache[0] < _STORES_CACHE_TTL:
         return _stores_cache[1]
-    http = session or requests
+    fresh = disk_cache.read_fresh(
+        "all", _STORES_CACHE_NAMESPACE, ttl=_STORES_DISK_TTL
+    )
+    if isinstance(fresh, list) and fresh:
+        stores = [dict(s) for s in fresh if isinstance(s, dict)]
+        if stores:
+            _stores_cache = (now, stores)
+            return stores
+    if not _force_refresh:
+        # Stale-while-revalidate: serve the stale directory instantly
+        # and let a detached refresher update it for the next run,
+        # within the grace window.  Beyond grace (or if spawning
+        # fails) fall through to the synchronous refresh below.
+        aged = _disk_stores_with_age()
+        if aged is not None:
+            stale_stores, age = aged
+            if age <= _STORES_STALE_GRACE and _spawn_background_refresh():
+                return stale_stores
+    http = http_client(session)
     try:
         response = http.post(STORES_URL, json={"store": ""}, headers=_HEADERS, timeout=30)
         response.raise_for_status()
         data = response.json()
     except Exception:
-        return []
+        # Refresh failed: fall back to the stale on-disk directory
+        # rather than returning nothing for an otherwise-known store.
+        return _disk_stores() or []
     if not isinstance(data, list):
-        return []
+        return _disk_stores() or []
     stores = [_normalize_store(raw) for raw in data if isinstance(raw, dict)]
     if stores:
         _stores_cache = (now, stores)
-    return stores
+        disk_cache.write_entry("all", _STORES_CACHE_NAMESPACE, stores)
+        return stores
+    return _disk_stores() or []
 
 
 def list_stores(session: Any = None) -> list[dict]:
-    return list(_fetch_all_stores(session))
+    # Copies: callers (search merging) mutate the dicts they get.
+    return [dict(store) for store in _fetch_all_stores(session)]
 
 
 def search_stores(keyword: str, session: Any = None) -> list[dict]:
@@ -103,7 +199,7 @@ def search_stores(keyword: str, session: Any = None) -> list[dict]:
         return []
     needle = normalize_name(keyword)
     return [
-        store
+        dict(store)
         for store in _fetch_all_stores(session)
         if needle in normalize_name(store.get("name") or "")
         or needle in normalize_name(store.get("address") or "")
@@ -115,7 +211,7 @@ def get_store(store_id: str, session: Any = None) -> dict | None:
         return None
     for store in _fetch_all_stores(session):
         if store["store_id"] == store_id:
-            return store
+            return dict(store)
     return None
 
 
@@ -143,14 +239,14 @@ def _clean_name(name: str) -> str:
     return normalize_name(cleaned)
 
 
-def _search_items(keyword: str, session: Any = None) -> list[dict]:
-    http = session or requests
+def _search_items(keyword: str, session: Any = None, timeout: float = 20) -> list[dict]:
+    http = http_client(session)
     try:
         response = http.get(
             SEARCH_URL,
             params={"keyword": keyword, "languageCode": "zh-TW"},
             headers=_HEADERS,
-            timeout=20,
+            timeout=timeout,
         )
         response.raise_for_status()
         payload = response.json()
@@ -189,7 +285,9 @@ def format_catalog_product(product: dict) -> dict:
     }
 
 
-def _items_by_code(codes: Iterable[str], session: Any = None) -> dict[str, dict]:
+def _items_by_code(
+    codes: Iterable[str], session: Any = None, timeout: float = 20
+) -> dict[str, dict]:
     """Map CMNO -> chosen search item, via batched product-<id> queries."""
     wanted = {str(c) for c in codes if c not in (None, "")}
     found: dict[str, list[dict]] = {}
@@ -197,7 +295,7 @@ def _items_by_code(codes: Iterable[str], session: Any = None) -> dict[str, dict]
     for start in range(0, len(ordered), _BATCH_SIZE):
         batch = ordered[start : start + _BATCH_SIZE]
         keyword = ",".join("product-" + code for code in batch)
-        for item in _search_items(keyword, session):
+        for item in _search_items(keyword, session, timeout=timeout):
             item_id = str(item.get("id") or "").removeprefix("product-")
             if item_id in wanted:
                 found.setdefault(item_id, []).append(item)
@@ -209,12 +307,14 @@ def _items_by_code(codes: Iterable[str], session: Any = None) -> dict[str, dict]
     return result
 
 
-def _item_by_name(name: str, session: Any = None) -> dict | None:
+def _item_by_name(
+    name: str, session: Any = None, timeout: float = 20
+) -> dict | None:
     if not name:
         return None
     # Search without the 配貨 prefix; match exactly after cleaning.
     query = re.sub(r"^(?:星[—－-]?)?[一二三四五六日]配", "", name.strip())
-    items = _search_items(query or name, session)
+    items = _search_items(query or name, session, timeout=timeout)
     matches = [
         item
         for item in items
@@ -241,19 +341,40 @@ def _discounted(price: int | float) -> int:
     return math.floor(price * DISCOUNT_RATE + 0.5)
 
 
-def enrich_products(products: list[dict], session: Any = None) -> None:
-    """Fill price/discounted_price/picture_url on stock product dicts in place."""
-    by_code = _items_by_code([p.get("code") for p in products], session)
+def enrich_products(
+    products: list[dict], session: Any = None, timeout: float = _ENRICH_TIMEOUT
+) -> None:
+    """Fill price/discounted_price/picture_url on stock product dicts in place.
+
+    Price filling is optional enrichment: it runs under a short
+    ``timeout`` budget (default 5s total for the name-fallback phase);
+    once the budget is spent, remaining products keep ``None`` prices
+    instead of stalling the whole command on a slow upstream.
+    """
+    started = time.monotonic()
+
+    def remaining() -> float:
+        return timeout - (time.monotonic() - started)
+
+    by_code: dict[str, dict] = {}
+    if remaining() > 0:
+        by_code = _items_by_code(
+            [p.get("code") for p in products], session, timeout=remaining()
+        )
     by_name: dict[str, dict | None] = {}
     for product in products:
         item = by_code.get(str(product.get("code") or ""))
         if item is None:
             name = product.get("name") or ""
             if name not in by_name:
-                try:
-                    by_name[name] = _item_by_name(name, session)
-                except Exception:
+                budget = remaining()
+                if budget <= 0:
                     by_name[name] = None
+                else:
+                    try:
+                        by_name[name] = _item_by_name(name, session, timeout=budget)
+                    except Exception:
+                        by_name[name] = None
             item = by_name[name]
         if item is None:
             product["price"] = None

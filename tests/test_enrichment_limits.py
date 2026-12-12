@@ -1,0 +1,378 @@
+"""P1/P3 tests: enrichment must not run for stores that get discarded.
+
+- FamilyMart ``store_stock`` scans nearby unenriched, enriches only the
+  matched store (including the pkeynew second-lookup path).
+- ``nearby --chain all --limit N`` enriches only the merged winners.
+- ``search --limit`` reaches the adapter, which slices by distance
+  before merging live stock.
+- Optional enrichment requests use a short (<=5s) timeout.
+"""
+
+from __future__ import annotations
+
+import json
+import types
+
+import pytest
+
+from adapters import registry
+from adapters.family_mart_tw.stock import nearby_stock, store_stock
+
+
+def _store(old_pkey, name, code, product_name):
+    return {
+        "oldPKey": old_pkey, "name": name, "address": "高雄市",
+        "longitude": 120.28531, "latitude": 22.625015, "distance": 100.0,
+        "updateDate": "2026-12-11T12:40:02+08:00",
+        "info": [{
+            "code": "A", "qty": 1,
+            "categories": [{
+                "code": "063", "name": "飯糰二配", "qty": 1,
+                "products": [{"code": code, "name": product_name, "qty": 1}],
+            }],
+        }],
+    }
+
+
+TWO_STORES = {
+    "code": 1,
+    "data": [
+        _store("007122", "全家第一店", "111", "鮪魚飯糰"),
+        _store("007123", "全家第二店", "222", "鮭魚飯糰"),
+    ],
+}
+
+
+class FakeSession:
+    """MapProductInfo POST + retail-search GETs, recording keywords."""
+
+    def __init__(self, payload=None, fail_gets=False):
+        self.payload = payload if payload is not None else TWO_STORES
+        self.fail_gets = fail_gets
+        self.get_calls = []  # (params, timeout)
+
+    def post(self, url, **kwargs):
+        payload = self.payload
+
+        class Resp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return payload
+
+        return Resp()
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.get_calls.append((params, timeout))
+        if self.fail_gets:
+            raise ConnectionError("down")
+        keyword = (params or {}).get("keyword", "")
+        items = []
+        for code, name in (("111", "鮪魚飯糰"), ("222", "鮭魚飯糰")):
+            if f"product-{code}" in keyword:
+                items.append({
+                    "id": f"product-{code}", "name": f"二配{name}",
+                    "price": "35", "image": f"https://example.test/{code}.png",
+                })
+
+        class Resp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {
+                    "isSuccess": True,
+                    "result": {"storeInfo": {"product": items}},
+                }
+
+        return Resp()
+
+    @property
+    def requested_codes(self) -> str:
+        return ",".join(p.get("keyword", "") for p, _ in self.get_calls)
+
+    @property
+    def timeouts(self):
+        return [t for _, t in self.get_calls]
+
+
+def test_family_nearby_enrich_false_skips_price_lookups():
+    session = FakeSession()
+    stores = nearby_stock(22.62477, 120.28468, session=session, enrich=False)
+    assert session.get_calls == []
+    product = stores[0]["categories"][0]["subcategories"][0]["products"][0]
+    assert product["price"] is None
+
+
+def test_family_store_enriches_only_matched_store():
+    session = FakeSession()
+    store = store_stock("007122", 22.62477, 120.28468, session=session)
+    assert store["name"] == "全家第一店"
+    # Only the matched store's product code was price-looked-up; the
+    # other nearby store (scanned and discarded) cost no GETs.
+    assert "product-111" in session.requested_codes
+    assert "product-222" not in session.requested_codes
+    product = store["categories"][0]["subcategories"][0]["products"][0]
+    assert product["price"] == 35
+
+
+def test_family_store_pkeynew_path_enriches_only_matched(monkeypatch):
+    from adapters.family_mart_tw import stock as family_stock
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "get_store",
+        lambda store_id, session=None: {
+            "store_id": "022915", "name": "全家第二店",
+            "address": "高雄市", "latitude": 22.625015, "longitude": 120.285308,
+            "chain": "family-mart-tw",
+        } if store_id == "022915" else None,
+    )
+    session = FakeSession()
+    store = store_stock("022915", 22.62477, 120.28468, session=session)
+    assert store["name"] == "全家第二店"
+    assert "product-222" in session.requested_codes
+    assert "product-111" not in session.requested_codes
+
+
+def test_family_search_limit_slices_before_merge_and_enrich(monkeypatch):
+    from adapters.family_mart_tw import stock as family_stock
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "search_stores",
+        lambda keyword, session=None: [
+            {"store_id": "D2", "name": "全家第二店", "address": "高雄市",
+             "latitude": 22.626, "longitude": 120.286, "chain": "family-mart-tw"},
+            {"store_id": "D1", "name": "全家第一店", "address": "高雄市",
+             "latitude": 22.6251, "longitude": 120.2854, "chain": "family-mart-tw"},
+        ],
+    )
+    session = FakeSession()
+    hits = family_stock.search_stores(
+        "全家", 22.62477, 120.28468, session=session, limit=1,
+    )
+    assert [h["name"] for h in hits] == ["全家第一店"]  # nearest directory hit
+    assert hits[0]["store_id"] == "007122"  # stock id merged in
+    assert "product-111" in session.requested_codes
+    assert "product-222" not in session.requested_codes
+
+
+def test_family_enrichment_uses_short_timeout():
+    session = FakeSession(fail_gets=True)
+    stores = nearby_stock(22.62477, 120.28468, session=session)
+    assert stores  # enrichment failure never fails the stock query
+    assert session.timeouts
+    assert all(t is not None and t <= 5 for t in session.timeouts)
+
+
+# ---------------------------------------------------------------------------
+# 7-ELEVEN: enrich=False summaries + search limit slicing
+# ---------------------------------------------------------------------------
+
+
+def _seven_nearby_setup(monkeypatch):
+    from adapters.seven_eleven_tw import stock as seven_stock
+
+    monkeypatch.setattr(seven_stock, "has_live_credentials", lambda: True)
+    monkeypatch.setattr(
+        seven_stock, "_post_live",
+        lambda *a, **kw: {"element": {"StoreStockItemList": [{
+            "StoreNo": "254878", "StoreName": "一零一", "Distance": 42,
+            "RemainingQty": 2,
+            "CategoryStockItems": [{
+                "NodeID": 101, "Name": "飯糰", "RemainingQty": 2,
+                "ItemList": [{"ItemName": "鮭魚飯糰", "RemainingQty": 2}],
+            }],
+        }]}},
+    )
+    return seven_stock
+
+
+def test_seven_nearby_enrich_false_skips_address_and_price(monkeypatch):
+    seven_stock = _seven_nearby_setup(monkeypatch)
+    calls = {"fill": 0, "price": 0}
+    monkeypatch.setattr(
+        seven_stock, "_fill_store_info",
+        lambda *a, **kw: calls.__setitem__("fill", calls["fill"] + 1),
+    )
+    monkeypatch.setattr(
+        seven_stock, "_enrich_store_prices",
+        lambda *a, **kw: calls.__setitem__("price", calls["price"] + 1),
+    )
+    stores = seven_stock.nearby_stock(25.033, 121.565, session=object(), enrich=False)
+    assert len(stores) == 1
+    assert stores[0]["address"] is None
+    assert calls == {"fill": 0, "price": 0}
+
+
+def test_seven_store_info_disk_cached_by_store_id(monkeypatch):
+    seven_stock = _seven_nearby_setup(monkeypatch)
+    fetch_calls = []
+
+    def fake_by_keyword(keyword, **kw):
+        fetch_calls.append((keyword, kw.get("timeout")))
+        return [{
+            "store_id": "262400", "name": "鹽埕",
+            "address": "高雄市鹽埕區大仁路137號",
+            "latitude": 22.62598, "longitude": 120.283281,
+            "chain": "seven-eleven-tw",
+        }]
+
+    monkeypatch.setattr(seven_stock, "stores_by_keyword", fake_by_keyword)
+    monkeypatch.setattr(seven_stock.auth, "get_access_token", lambda *a, **kw: "tok")
+
+    def bare_store():
+        return [{
+            "chain": "seven-eleven-tw", "store_id": "262400", "name": "鹽埕",
+            "address": None, "latitude": None, "longitude": None,
+            "distance_m": None, "categories": [],
+        }]
+
+    stores = bare_store()
+    seven_stock._fill_store_info(stores, 22.6247842, 120.2847437, http=object(), timeout=20)
+    assert stores[0]["address"] == "高雄市鹽埕區大仁路137號"
+    # Enrichment deadline: the fill-in lookup must not use the 20s core timeout.
+    assert fetch_calls and all(t is not None and t <= 5 for _, t in fetch_calls)
+
+    monkeypatch.setattr(
+        seven_stock, "stores_by_keyword",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must hit disk cache")),
+    )
+    stores2 = bare_store()
+    seven_stock._fill_store_info(stores2, 22.6247842, 120.2847437, http=object(), timeout=20)
+    assert stores2[0]["address"] == "高雄市鹽埕區大仁路137號"
+    assert stores2[0]["latitude"] == 22.62598
+
+
+def test_seven_search_limit_slices_hits_before_stock_merge(monkeypatch):
+    seven_stock = _seven_nearby_setup(monkeypatch)
+    monkeypatch.setattr(
+        seven_stock, "stores_by_keyword",
+        lambda keyword, **kw: [
+            {"store_id": "333333", "name": "鹽埕遠店", "address": "高雄市",
+             "latitude": 22.66, "longitude": 120.30, "chain": "seven-eleven-tw"},
+            {"store_id": "111111", "name": "鹽埕近店", "address": "高雄市",
+             "latitude": 22.625, "longitude": 120.285, "chain": "seven-eleven-tw"},
+            {"store_id": "222222", "name": "鹽埕中店", "address": "高雄市",
+             "latitude": 22.635, "longitude": 120.29, "chain": "seven-eleven-tw"},
+        ],
+    )
+    nearby_kwargs = {}
+
+    def fake_nearby_live(lat, lng, http, timeout, fill_info=True, enrich=True):
+        nearby_kwargs["enrich"] = enrich
+        nearby_kwargs["fill_info"] = fill_info
+        return [{
+            "chain": "seven-eleven-tw", "store_id": "111111", "name": "鹽埕近店",
+            "address": None, "latitude": None, "longitude": None,
+            "distance_m": 50.0, "updated_at": "2026-12-12T13:00:00+08:00",
+            "discount_rate": 0.65, "total_qty": 1,
+            "categories": [], "stock_source": "live",
+        }]
+
+    monkeypatch.setattr(seven_stock, "_nearby_stock_live", fake_nearby_live)
+    hits = seven_stock.search_stores(
+        "鹽埕", 22.6247842, 120.2847437, session=object(), limit=2,
+    )
+    # Nearest two directory hits survive; the far hit never reaches merge.
+    assert [h["store_id"] for h in hits] == ["111111", "222222"]
+    assert nearby_kwargs == {"enrich": False, "fill_info": False}
+
+
+# ---------------------------------------------------------------------------
+# CLI level: nearby two-stage enrichment, search limit forwarding
+# ---------------------------------------------------------------------------
+
+
+def _recording_module(chain, enriched_log):
+    def nearby_stock(lat, lng, **kw):
+        enrich = kw.get("enrich", True)
+        return [{
+            "chain": chain, "store_id": f"{chain}-{d}", "name": chain,
+            "distance_m": float(d), "total_qty": 1,
+            "categories": [{
+                "code": "c", "name": "c", "qty": 1,
+                "subcategories": [{
+                    "code": "s", "name": "s", "qty": 1,
+                    "products": [{
+                        "code": "p", "name": "飯糰", "qty": 1,
+                        "price": 99 if enrich else None,
+                        "discounted_price": None, "picture_url": None,
+                    }],
+                }],
+            }],
+        } for d in (10, 50)]
+
+    def enrich_stores(stores, lat, lng, **kw):
+        for store in stores:
+            enriched_log.append(store["store_id"])
+            for cat in store["categories"]:
+                for sub in cat["subcategories"]:
+                    for product in sub["products"]:
+                        product["price"] = 77
+
+    return types.SimpleNamespace(
+        CHAIN=chain, DISPLAY_NAME=chain,
+        nearby_stock=nearby_stock,
+        store_stock=lambda *a, **kw: None,
+        enrich_stores=enrich_stores,
+    )
+
+
+@pytest.fixture()
+def two_fake_chains():
+    registry.reset_registry()
+    registry._REGISTRY = {}  # isolate from auto-discovered real adapters
+    enriched = []
+    registry.register_module(_recording_module("aaa-tw", enriched))
+    registry.register_module(_recording_module("bbb-tw", enriched))
+    yield enriched
+    registry.reset_registry()
+
+
+def test_nearby_all_limit_enriches_only_merged_winners(two_fake_chains, capsys):
+    from cli.main import main
+
+    assert main([
+        "nearby", "--chain", "all", "--lat", "25.033", "--lng", "121.565",
+        "--limit", "2",
+    ]) == 0
+    data = json.loads(capsys.readouterr().out)
+    # Both chains returned a 10m store; only those two (the winners)
+    # were enriched — the discarded 50m stores cost no enrichment.
+    assert sorted(two_fake_chains) == ["aaa-tw-10", "bbb-tw-10"]
+    assert [s["store_id"] for s in data["stores"]] == ["aaa-tw-10", "bbb-tw-10"]
+    for store in data["stores"]:
+        product = store["categories"][0]["subcategories"][0]["products"][0]
+        assert product["price"] == 77
+
+
+def test_search_limit_forwarded_to_adapter(capsys):
+    registry.reset_registry()
+    seen = {}
+
+    def search_stores(keyword, lat, lng, **kw):
+        seen.update(kw)
+        return [{
+            "chain": "fake-tw", "store_id": f"F{d}", "name": "Fake",
+            "distance_m": float(d), "total_qty": 0, "categories": [],
+        } for d in (300, 100, 200)]
+
+    registry.register_module(types.SimpleNamespace(
+        CHAIN="fake-tw", DISPLAY_NAME="Fake",
+        nearby_stock=lambda lat, lng, **kw: [],
+        store_stock=lambda *a, **kw: None,
+        search_stores=search_stores,
+    ))
+    try:
+        from cli.main import main
+
+        assert main([
+            "search", "fake", "--chain", "fake-tw",
+            "--lat", "25.033", "--lng", "121.565", "--limit", "2",
+        ]) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert seen.get("limit") == 2
+        assert [s["store_id"] for s in data["stores"]] == ["F100", "F200"]
+    finally:
+        registry.reset_registry()

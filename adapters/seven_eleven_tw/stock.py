@@ -16,14 +16,18 @@ official freshfoods feed directly (see
 
 from __future__ import annotations
 
+import inspect
 import math
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import requests
 
+from adapters import cache as disk_cache
 from adapters.base import AdapterError
+from adapters.http_client import http_client
 from adapters.seven_eleven_tw import auth, catalog as seven_catalog
 
 # Direct upstream LoveFood API (no CF Worker in between).
@@ -34,6 +38,13 @@ STORE_BY_ADDRESS_PATH = "Master/FrontendStore/GetStoreByAddress"
 TAIPEI = ZoneInfo("Asia/Taipei")
 
 DEFAULT_TIMEOUT = 20
+# Optional enrichment (address fill-in, store-existence probe) runs
+# under this deadline per request; core stock queries keep
+# DEFAULT_TIMEOUT.  A slow enrichment lookup abandons its field
+# instead of stalling the whole command.
+_ENRICH_TIMEOUT = 5.0
+_STORE_INFO_DISK_TTL = 30 * 24 * 3600.0  # store address/coords barely change
+_STORE_INFO_NAMESPACE = "seven-store-info"
 # i珍食 discount is time-based, not a constant: 65折 10:00-17:00 and
 # 20:00-03:00, 8折 19:00-19:59 (Asia/Taipei), no window otherwise.
 # See catalog.current_discount_rate.
@@ -91,16 +102,31 @@ def nearby_stock(
     timeout: float = DEFAULT_TIMEOUT,
     session: requests.Session | None = None,
     limit: int | None = None,
+    enrich: bool = True,
 ) -> list[dict]:
     """Return nearby stores with their near-expiry stock, nearest first.
 
     Live LoveFood API only; raises :class:`SevenElevenError` when no
     live credentials are configured or the call fails.  ``limit``
     slices to the nearest stores before address/price enrichment.
+    ``enrich=False`` returns bare summaries (no per-store address
+    fill-in, no price lookups) for callers that merge/slice across
+    chains first and enrich only the final selection.
     """
     _require_live_credentials()
-    http = session or requests
-    return _nearby_stock_live(latitude, longitude, http, timeout, limit=limit)
+    http = http_client(session)
+    # Signature-aware so doubles with the older _nearby_stock_live
+    # shape (no ``enrich`` parameter) keep working.
+    kwargs: dict = {"limit": limit}
+    try:
+        params = inspect.signature(_nearby_stock_live).parameters
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        params = {}
+    if "enrich" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        kwargs["enrich"] = enrich
+    return _nearby_stock_live(latitude, longitude, http, timeout, **kwargs)
 
 
 def store_stock(
@@ -113,7 +139,7 @@ def store_stock(
 ) -> dict | None:
     """Return near-expiry stock for one store by store number (live only)."""
     _require_live_credentials()
-    http = session or requests
+    http = http_client(session)
     return _store_stock_live(store_id, latitude, longitude, http, timeout)
 
 
@@ -131,7 +157,7 @@ def stores_by_keyword(
     callers that need fail-soft behavior should catch it.
     """
     _require_live_credentials()
-    http = session or requests
+    http = http_client(session)
     payload = _post_live(
         STORE_BY_ADDRESS_PATH,
         {},
@@ -202,18 +228,51 @@ def search_stores(
     *,
     timeout: float = DEFAULT_TIMEOUT,
     session: requests.Session | None = None,
+    limit: int | None = None,
 ) -> list[dict]:
     """Nationwide keyword search with live stock merged near the reference.
 
     Store matching runs over the official store-by-address API, so a
-    keyword can hit stores anywhere in Taiwan.  Hits near the
-    reference point are merged with one nearby-stock query to carry
-    the same stock fields as ``nearby``; farther hits carry the
-    stock fields as ``None``/``[]`` rather than guessed zeros.  No
-    hits -> ``[]`` without any stock query.  Raises
+    keyword can hit stores anywhere in Taiwan.  Hits are sorted by
+    distance and sliced to ``limit`` *before* any stock is merged, so
+    discarded hits cost no enrichment.  The nearby-stock summary runs
+    concurrently with the directory search (they are independent);
+    only surviving near hits merge its fields, and only merged hits
+    are price-enriched.  Farther hits carry the stock fields as
+    ``None``/``[]`` rather than guessed zeros.  Raises
     :class:`SevenElevenError` when the store search itself fails.
     """
-    http = session or requests
+    http = http_client(session)
+
+    # Nearby summary in a daemon thread: independent of the directory
+    # search, and discarded without joining when no hit needs it (a
+    # pool worker would still be joined at interpreter exit).
+    summary_box: dict = {}
+
+    def fetch_summary() -> None:
+        # fill_info=False: hits already carry address/coords from the
+        # store search; nearby summaries only add stock fields.
+        # enrich=False: no address fill-in or price lookups for stores
+        # that may be sliced away below.  (Signature-aware so test
+        # doubles with the older _nearby_stock_live shape keep working.)
+        kwargs: dict = {"fill_info": False}
+        try:
+            params = inspect.signature(_nearby_stock_live).parameters
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            params = {}
+        if "enrich" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            kwargs["enrich"] = False
+        try:
+            summary_box["result"] = _nearby_stock_live(
+                latitude, longitude, http, timeout, **kwargs
+            )
+        except BaseException as exc:  # merged stock is fail-soft
+            summary_box["error"] = exc
+
+    summary_thread = threading.Thread(target=fetch_summary, daemon=True)
+    summary_thread.start()
     hits = stores_by_keyword(keyword, timeout=timeout, session=http)
     if not hits:
         return []
@@ -222,6 +281,11 @@ def search_stores(
         hit["distance_m"] = _distance_m(
             latitude, longitude, hit.get("latitude"), hit.get("longitude")
         )
+    hits.sort(
+        key=lambda h: h["distance_m"] if h.get("distance_m") is not None else float("inf")
+    )
+    if limit is not None:
+        hits = hits[:limit]
 
     stock_by_id: dict[str, dict] = {}
     near = [
@@ -230,17 +294,14 @@ def search_stores(
         if hit.get("distance_m") is not None and hit["distance_m"] <= _SEARCH_MERGE_RADIUS_M
     ]
     if near:
-        try:
-            # fill_info=False: hits already carry address/coords from
-            # the store search; nearby summaries only add stock fields.
-            nearby = _nearby_stock_live(
-                latitude, longitude, http, timeout, fill_info=False
-            )
-        except Exception:
-            nearby = []
+        summary_thread.join()
+        nearby = (
+            [] if "error" in summary_box else summary_box.get("result") or []
+        )
         stock_by_id = {store["store_id"]: store for store in nearby}
 
     rate = seven_catalog.current_discount_rate()
+    merged: list[dict] = []
     for hit in hits:
         match = stock_by_id.get(hit["store_id"])
         if match is not None:
@@ -251,12 +312,15 @@ def search_stores(
                 hit[field] = match.get(field)
             if match.get("distance_m") is not None:
                 hit["distance_m"] = match["distance_m"]
+            merged.append(hit)
         else:
             hit["total_qty"] = None
             hit["categories"] = []
             hit["discount_rate"] = rate
             hit["stock_source"] = None
             hit["updated_at"] = None
+    # Prices only for hits that survived slicing and actually merged.
+    _enrich_store_prices(merged, http)
     return hits
 
 
@@ -330,15 +394,60 @@ def _post_live(path: str, body: dict, http, timeout: float, params: dict | None 
     return payload
 
 
+def _disk_store_info(store_id) -> dict | None:
+    """Fresh on-disk store info by store number (30d TTL), or None."""
+    payload = disk_cache.read_fresh(
+        str(store_id), _STORE_INFO_NAMESPACE, ttl=_STORE_INFO_DISK_TTL
+    )
+    if isinstance(payload, dict) and payload.get("store_id") == str(store_id):
+        return dict(payload)
+    return None
+
+
+def _cache_store_info(match: dict | None) -> None:
+    if match and match.get("store_id") and match.get("address") is not None:
+        disk_cache.write_entry(
+            str(match["store_id"]), _STORE_INFO_NAMESPACE, dict(match)
+        )
+
+
+def cached_store_by_id(store_id, http, timeout: float = _ENRICH_TIMEOUT) -> dict | None:
+    """Store directory entry by number: disk cache first, live API second.
+
+    The live fallback queries ``GetStoreByAddress`` with the given
+    (enrichment) timeout and persists any match for 30 days.
+    """
+    hit = _disk_store_info(store_id)
+    if hit is not None:
+        return hit
+    found = stores_by_keyword(str(store_id), timeout=timeout, session=http)
+    match = next(
+        (dict(s) for s in found if s.get("store_id") == str(store_id)), None
+    )
+    _cache_store_info(match)
+    return match
+
+
 def _fill_store_info(stores: list[dict], latitude, longitude, http, timeout) -> None:
     """Fill address/coords from the official online store search, fail-soft.
 
     Stock payloads carry only StoreNo/StoreName/Distance/RemainingQty/
     IsOperateTime/CategoryStockItems.  Address + coordinates come from
     ``GetStoreByAddress`` queried by store number (one call per store
-    missing them, run concurrently).  Any failure leaves the ``None``
-    values untouched.
+    missing them, run concurrently) — or from the 30-day on-disk cache
+    keyed by store number, which makes warm runs free.  Lookups run
+    under the short enrichment deadline; any failure leaves the
+    ``None`` values untouched.
     """
+    enrich_timeout = min(timeout, _ENRICH_TIMEOUT) if timeout else _ENRICH_TIMEOUT
+
+    def apply(store, match) -> None:
+        if match is None:
+            return
+        for field in ("address", "latitude", "longitude"):
+            if store.get(field) is None and match.get(field) is not None:
+                store[field] = match[field]
+
     missing = [
         store
         for store in stores
@@ -346,33 +455,33 @@ def _fill_store_info(stores: list[dict], latitude, longitude, http, timeout) -> 
         or store.get("latitude") is None
         or store.get("longitude") is None
     ]
-    if missing:
+    to_fetch = []
+    for store in missing:
+        hit = _disk_store_info(store.get("store_id"))
+        if hit is not None:
+            apply(store, hit)
+        elif store.get("store_id"):
+            to_fetch.append(store)
+    if to_fetch:
         # Warm the token cache in the main thread first so concurrent
         # lookups never race a token exchange/refresh.
         try:
-            auth.get_access_token(http, timeout=timeout)
+            auth.get_access_token(http, timeout=enrich_timeout)
         except Exception:
             pass
 
         def fetch(store):
             try:
-                found = stores_by_keyword(
-                    store["store_id"], timeout=timeout, session=http
+                match = cached_store_by_id(
+                    store["store_id"], http, timeout=enrich_timeout
                 )
             except Exception:
                 return store, None
-            match = next(
-                (s for s in found if s.get("store_id") == store["store_id"]), None
-            )
             return store, match
 
-        with ThreadPoolExecutor(max_workers=min(16, len(missing))) as pool:
-            for store, match in pool.map(fetch, missing):
-                if match is None:
-                    continue
-                for field in ("address", "latitude", "longitude"):
-                    if store.get(field) is None and match.get(field) is not None:
-                        store[field] = match[field]
+        with ThreadPoolExecutor(max_workers=min(16, len(to_fetch))) as pool:
+            for store, match in pool.map(fetch, to_fetch):
+                apply(store, match)
 
     for store in stores:
         if store.get("distance_m") is None and store.get("latitude") is not None:
@@ -398,9 +507,58 @@ def _enrich_store_prices(stores: list[dict], http) -> None:
         pass
 
 
+def enrich_stores(
+    stores: list[dict],
+    latitude: float | None = None,
+    longitude: float | None = None,
+    *,
+    session: requests.Session | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> None:
+    """Fill address/coords + prices on already-fetched summaries, in place.
+
+    The second phase of the CLI's two-stage nearby flow: summaries are
+    merged and sliced first, then only the selected stores pay for the
+    per-store ``GetStoreByAddress`` and freshfoods price lookups.
+    Fail-soft like the inline enrichment it replaces.
+    """
+    if not stores:
+        return
+    http = http_client(session)
+    _fill_store_info(stores, latitude, longitude, http, timeout)
+    _enrich_store_prices(stores, http)
+
+
+def _prime_price_index(http) -> threading.Thread:
+    """Start loading the freshfoods price index in a daemon thread.
+
+    The index load is independent of the stock detail call, so it runs
+    concurrently with it; callers ``join()`` the thread right before
+    price enrichment to collect the result from the in-process cache.
+    """
+    def load() -> None:
+        try:
+            seven_catalog._load_price_index(http)
+        except Exception:  # pragma: no cover - fail-soft enrichment
+            pass
+
+    thread = threading.Thread(target=load, daemon=True)
+    thread.start()
+    return thread
+
+
 def _nearby_stock_live(
-    latitude, longitude, http, timeout, limit: int | None = None, fill_info: bool = True
+    latitude,
+    longitude,
+    http,
+    timeout,
+    limit: int | None = None,
+    fill_info: bool = True,
+    enrich: bool = True,
 ) -> list[dict]:
+    # Price-index load is independent of the stock call: start it now,
+    # collect it at enrichment time below.
+    prime = _prime_price_index(http) if enrich else None
     location = {"Latitude": latitude, "Longitude": longitude}
     payload = _post_live(
         NEARBY_STORE_LIST_PATH,
@@ -426,12 +584,15 @@ def _nearby_stock_live(
     )
     if limit is not None:
         stores = stores[:limit]
-    if fill_info:
+    if enrich and fill_info:
         _fill_store_info(stores, latitude, longitude, http, timeout)
         stores.sort(
             key=lambda s: s["distance_m"] if s["distance_m"] is not None else float("inf")
         )
-    _enrich_store_prices(stores, http)
+    if enrich:
+        if prime is not None:
+            prime.join()
+        _enrich_store_prices(stores, http)
     return stores
 
 
@@ -440,13 +601,18 @@ def _store_exists(store_id, http, timeout) -> bool | None:
     (the existence check itself failed, so callers keep the original
     upstream error instead of masking it as not-found)."""
     try:
-        found = stores_by_keyword(str(store_id), timeout=timeout, session=http)
+        # Supplementary probe: disk cache first, short enrichment deadline.
+        match = cached_store_by_id(
+            str(store_id), http, timeout=min(timeout, _ENRICH_TIMEOUT)
+        )
     except Exception:
         return None
-    return any(s.get("store_id") == str(store_id) for s in found)
+    return match is not None
 
 
 def _store_stock_live(store_id, latitude, longitude, http, timeout) -> dict | None:
+    # Fetch the price index concurrently with the detail call below.
+    prime = _prime_price_index(http)
     try:
         payload = _post_live(
             STORE_DETAIL_PATH,
@@ -481,6 +647,7 @@ def _store_stock_live(store_id, latitude, longitude, http, timeout) -> dict | No
             f"7-ELEVEN store detail returned store {store['store_id']}, expected {store_id}"
         )
     _fill_store_info([store], latitude, longitude, http, timeout)
+    prime.join()
     _enrich_store_prices([store], http)
     return store
 

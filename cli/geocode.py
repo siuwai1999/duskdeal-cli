@@ -14,9 +14,14 @@ import re
 import time
 from typing import Any
 
-import requests
+from adapters import cache as disk_cache
+from adapters.http_client import http_client
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+# Geocoding results are effectively permanent (addresses rarely move)
+# and Nominatim's usage policy asks clients to cache results anyway.
+_GEOCODE_CACHE_TTL = 90 * 24 * 3600.0
+_GEOCODE_CACHE_NAMESPACE = "geocode"
 _HEADERS = {
     "User-Agent": "duskdeal-cli/0.1 (+https://github.com/siuwai1999/duskdeal-cli)",
     "Accept": "application/json",
@@ -128,7 +133,18 @@ def geocode_address(
     """
     if not address or not address.strip():
         raise AddressNotFoundError("no coordinates found for address: ")
-    http = session or requests
+    cache_key = address.strip()
+    cached = disk_cache.read_fresh(
+        cache_key, _GEOCODE_CACHE_NAMESPACE, ttl=_GEOCODE_CACHE_TTL
+    )
+    if isinstance(cached, (list, tuple)) and len(cached) == 2:
+        try:
+            lat, lng = float(cached[0]), float(cached[1])
+        except (TypeError, ValueError):
+            lat = lng = None  # corrupt entry: fall through to a live query
+        if lat is not None and -90 <= lat <= 90 and -180 <= lng <= 180:
+            return lat, lng
+    http = http_client(session)
     variants = _query_variants(address)
     for index, query in enumerate(variants):
         if index and session is None:
@@ -142,6 +158,9 @@ def geocode_address(
                 f"geocoding failed for address {address!r}: {exc}"
             ) from exc
         if coords is not None:
+            disk_cache.write_entry(
+                cache_key, _GEOCODE_CACHE_NAMESPACE, [coords[0], coords[1]]
+            )
             return coords
     raise AddressNotFoundError(f"no coordinates found for address: {address}")
 

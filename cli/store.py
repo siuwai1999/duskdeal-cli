@@ -57,6 +57,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "--no-pictures", action="store_true",
         help="strip picture_url fields",
     )
+    parser.add_argument(
+        "--no-cache", action="store_true",
+        help="disable the on-disk cache for this run (always query live)",
+    )
     parser.set_defaults(func=run)
 
 

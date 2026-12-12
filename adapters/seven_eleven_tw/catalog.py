@@ -33,9 +33,9 @@ from typing import Any
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
 
-import requests
-
+from adapters import cache as disk_cache
 from adapters.base import normalize_name
+from adapters.http_client import http_client
 
 FRESHFOODS_URL = "https://www.7-11.com.tw/freshfoods/Read_Food_xml_hot.aspx"
 # Category folders in the same order the official feed's index
@@ -47,7 +47,13 @@ CATEGORIES = [
     "13_luwei", "15_health", "17_ohlala", "18_veg", "20_panini",
     "21_ice", "22_ice",
 ]
-_PRICE_INDEX_TTL = 3600.0
+_PRICE_INDEX_TTL = 3600.0  # in-process (within one CLI invocation)
+_PRICE_DISK_TTL = 24 * 3600.0  # on-disk, across invocations
+_PRICE_DISK_NAMESPACE = "seven-price-index"
+# Price filling is optional enrichment; a slow category feed must not
+# stall a stock query (the fetches run in parallel, so this bounds the
+# whole index load at ~5s).
+_PRICE_FETCH_TIMEOUT = 5.0
 TAIPEI = ZoneInfo("Asia/Taipei")
 
 _HEADERS = {
@@ -90,6 +96,17 @@ def search_stores(keyword: str, session: Any = None) -> list[dict]:
 def get_store(store_id: str, session: Any = None) -> dict | None:
     if not store_id:
         return None
+    # By-store-number lookups hit the 30-day disk cache in stock first
+    # (address/coords for a known store number barely change).
+    try:
+        from adapters.seven_eleven_tw import stock
+
+        # A None here means the live by-number search already ran and
+        # found no match; only an exception falls through to the
+        # keyword search below.
+        return stock.cached_store_by_id(str(store_id), http_client(session))
+    except Exception:
+        pass
     try:
         stores = _stores_by_keyword(str(store_id), session)
     except Exception:
@@ -122,13 +139,23 @@ def _load_price_index(session: Any = None) -> dict[str, dict | None]:
     if _price_index_cache is not None and now - _price_index_cache[0] < _PRICE_INDEX_TTL:
         return _price_index_cache[1]
 
-    http = session or requests
+    disk = disk_cache.read_fresh(
+        "all", _PRICE_DISK_NAMESPACE, ttl=_PRICE_DISK_TTL
+    )
+    if isinstance(disk, dict) and disk:
+        _price_index_cache = (now, disk)
+        return disk
+
+    http = http_client(session)
 
     def fetch_category(idx_folder):
         idx, folder = idx_folder
         try:
             response = http.get(
-                FRESHFOODS_URL, params={"": idx}, headers=_HEADERS, timeout=20
+                FRESHFOODS_URL,
+                params={"": idx},
+                headers=_HEADERS,
+                timeout=_PRICE_FETCH_TIMEOUT,
             )
             response.raise_for_status()
             return folder, ElementTree.fromstring(response.content)
@@ -169,6 +196,16 @@ def _load_price_index(session: Any = None) -> dict[str, dict | None]:
                 index[key] = existing
     if successes:
         _price_index_cache = (now, index)
+        # Only a complete fetch is persisted for 24h: a partial index
+        # cached that long would hide prices for the missing categories.
+        if successes == len(CATEGORIES):
+            disk_cache.write_entry("all", _PRICE_DISK_NAMESPACE, index)
+        return index
+    # Every category failed: fall back to a stale on-disk index if any.
+    stale = disk_cache.read_entry("all", _PRICE_DISK_NAMESPACE)
+    if stale is not None and isinstance(stale[0], dict) and stale[0]:
+        _price_index_cache = (now, stale[0])
+        return stale[0]
     return index
 
 

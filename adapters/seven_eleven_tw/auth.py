@@ -45,6 +45,7 @@ When no source is configured, :func:`has_live_credentials` returns
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import time
@@ -54,6 +55,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
+
+from adapters import cache as disk_cache
+from adapters.http_client import http_client
 
 UPSTREAM_ORIGIN = "https://lovefood.openpoint.com.tw"
 EXCHANGE_PATH = "/LoveFood/api/v1/auth/exchange"
@@ -70,6 +74,12 @@ _CACHE: dict = {
     "expires_at": 0.0,
     "member_key": None,
 }
+
+# Access tokens are also persisted on disk (mode 0600, keyed by a hash
+# of the token source) so a fresh CLI process can reuse a still-valid
+# token instead of paying a broker/exchange round trip every run.
+_TOKEN_DISK_NAMESPACE = "seven-access-token"
+_TOKEN_DISK_KEY = "access-token"
 
 # Identical to Friendly-Cat Worker's TOKEN_REQUEST_HEADERS.
 _TOKEN_REQUEST_HEADERS = {
@@ -355,10 +365,61 @@ def has_live_credentials() -> bool:
     return get_credentials() is not None and _crypto_available()
 
 
+def _source_hash(source_key) -> str | None:
+    """Hash of a token-source identity (source secrets never hit disk)."""
+    if source_key is None:
+        return None
+    return hashlib.sha256(repr(source_key).encode("utf-8")).hexdigest()
+
+
+def _persist_access_token(source_key) -> None:
+    """Write the current in-process access token to the disk cache."""
+    token = _CACHE.get("access_token")
+    source_hash = _source_hash(source_key)
+    if not token or not source_hash:
+        return
+    disk_cache.write_entry(
+        _TOKEN_DISK_KEY,
+        _TOKEN_DISK_NAMESPACE,
+        {
+            "source_hash": source_hash,
+            "access_token": token,
+            "expires_at": _CACHE.get("expires_at") or 0.0,
+        },
+        private=True,
+    )
+
+
+def _load_access_token(source_key) -> str | None:
+    """Restore a still-valid disk-cached token for ``source_key``, if any."""
+    source_hash = _source_hash(source_key)
+    if not source_hash:
+        return None
+    entry = disk_cache.read_entry(_TOKEN_DISK_KEY, _TOKEN_DISK_NAMESPACE)
+    if entry is None:
+        return None
+    payload, _fetched_at = entry
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("source_hash") != source_hash:
+        return None
+    expires_at = payload.get("expires_at")
+    token = payload.get("access_token")
+    if not isinstance(token, str) or not token:
+        return None
+    if isinstance(expires_at, (int, float)) and time.time() < float(expires_at):
+        _CACHE["access_token"] = token
+        _CACHE["expires_at"] = float(expires_at)
+        _CACHE["member_key"] = source_key
+        return token
+    return None
+
+
 def invalidate_cached_token() -> None:
     _CACHE.update(
         access_token=None, refresh_token=None, expires_at=0.0, member_key=None
     )
+    disk_cache.delete_entry(_TOKEN_DISK_KEY, _TOKEN_DISK_NAMESPACE)
 
 
 def _available_refresh_token() -> str | None:
@@ -405,7 +466,7 @@ def _fetch_broker_token(http, timeout: float, broker_url: str) -> str:
     RefreshToken server-side; it returns only a short-lived
     AccessToken, so end users need no credentials of their own.
     """
-    session = http or requests
+    session = http_client(http)
     try:
         response = session.post(
             f"{broker_url}/token",
@@ -446,6 +507,7 @@ def _fetch_broker_token(http, timeout: float, broker_url: str) -> str:
     _CACHE["refresh_token"] = None
     _CACHE["expires_at"] = expires_epoch
     _CACHE["member_key"] = ("broker", broker_url)
+    _persist_access_token(("broker", broker_url))
     return access_token
 
 
@@ -539,7 +601,7 @@ def _error_detail(payload) -> str | None:
 
 
 def _post_token(path: str, body: dict, http, timeout: float, label: str) -> dict:
-    session = http or requests
+    session = http_client(http)
     try:
         response = session.post(
             f"{UPSTREAM_ORIGIN}{path}",
@@ -588,6 +650,7 @@ def _store_token_response(payload: dict, label: str, *, keep_refresh: bool) -> s
     _CACHE["access_token"] = access_token
     _CACHE["refresh_token"] = refresh_token
     _CACHE["expires_at"] = _token_expiry_epoch(access_token)
+    _persist_access_token(_member_source_key())
     return access_token
 
 
@@ -638,6 +701,7 @@ def refresh_access_token(
         _CACHE["access_token"] = None
         _CACHE["refresh_token"] = None
         _CACHE["expires_at"] = 0.0
+        disk_cache.delete_entry(_TOKEN_DISK_KEY, _TOKEN_DISK_NAMESPACE)
         raise
 
 
@@ -679,6 +743,10 @@ def get_access_token(
             and time.time() < _CACHE["expires_at"]
         ):
             return _CACHE["access_token"]
+        if not force_refresh:
+            disk_token = _load_access_token(("broker", broker_url))
+            if disk_token:
+                return disk_token
         return _fetch_broker_token(http, timeout, broker_url)
 
     if (
@@ -688,6 +756,11 @@ def get_access_token(
         and time.time() < _CACHE["expires_at"]
     ):
         return _CACHE["access_token"]
+
+    if not force_refresh:
+        disk_token = _load_access_token(source_key)
+        if disk_token:
+            return disk_token
 
     if not force_refresh and _available_refresh_token():
         try:

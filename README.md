@@ -44,6 +44,28 @@ uv tool install "duskdeal-cli[seven-eleven] @ git+https://github.com/siuwai1999/
 > `python3 -m venv --without-pip .venv` + `get-pip.py`. Contributors:
 > `python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"`.
 
+## Use with an AI agent (SKILL.md)
+
+This repo ships a `SKILL.md` at the root that teaches an AI agent the
+command/output semantics `--help` cannot show (when to use
+`nearby` vs `store`, why `total_qty: null` is not zero, discount
+windows, token-saving `--limit`/`--compact` usage). Copy it into your
+agent's skills directory as the `duskdeal` skill:
+
+```bash
+# Claude Code (user level; use .claude/skills/... for project level)
+mkdir -p ~/.claude/skills/duskdeal && cp SKILL.md ~/.claude/skills/duskdeal/
+
+# Codex
+mkdir -p ~/.codex/skills/duskdeal && cp SKILL.md ~/.codex/skills/duskdeal/
+
+# OpenCode (user level; use .opencode/skills/... for project level)
+mkdir -p ~/.config/opencode/skills/duskdeal && cp SKILL.md ~/.config/opencode/skills/duskdeal/
+```
+
+Other agents with shell access can simply be pointed at this repo's
+`SKILL.md` path — no MCP server or extra config is needed.
+
 ## How 7-ELEVEN live stock works
 
 LoveFood's API (`lovefood.openpoint.com.tw`) needs a short-lived
@@ -93,12 +115,33 @@ rate (see above; `null` outside any 7-ELEVEN window):
   matches exactly after stripping the 配貨 prefix. Conflicting
   prices are omitted (`price: null`), never guessed.
 - **7-ELEVEN**: `GET www.7-11.com.tw/freshfoods/Read_Food_xml_hot.aspx`
-  per fresh-food category (cached in-process for 1h), matched by
+  per fresh-food category (disk-cached for 24h, see below), matched by
   exact (then normalized-exact) product name.
 
 Store catalogs are likewise online: FamilyMart's store list comes
 from `POST family.map.com.tw/.../Select_StoreName`, 7-ELEVEN's from
 LoveFood's `Master/FrontendStore/GetStoreByAddress`.
+
+## On-disk cache
+
+The CLI is a new process on every invocation, so in-process caches
+cannot survive between runs. The slow-changing lookups are therefore
+persisted under `~/.cache/duskdeal/` (override with
+`DUSKDEAL_CACHE_DIR`; `$XDG_CACHE_HOME` is honoured):
+
+| Data | TTL |
+|---|---|
+| FamilyMart nationwide store directory | 24h (then serve-stale + detached background refresh; synchronous refresh beyond a 7-day grace, stale fallback on failure) |
+| 7-ELEVEN freshfoods price index | 24h (only complete fetches are persisted) |
+| 7-ELEVEN store address/coordinates (by store number) | 30 days |
+| Geocoding results (address → coordinates) | 90 days |
+| 7-ELEVEN access token (broker or local; file mode 600) | until token expiry |
+
+Pass `--no-cache` to `nearby`/`search`/`store` (or set
+`DUSKDEAL_NO_CACHE=1`) to bypass the cache for one run and always
+query live. `duskdeal doctor` reports the cache directory and entry
+count. Stock quantities themselves are never cached — they are always
+queried live.
 
 ## One-time setup for your own credentials (optional)
 

@@ -14,12 +14,15 @@ endpoint in some environments, so this adapter uses ``requests``.
 
 from __future__ import annotations
 
+import inspect
 import math
+import threading
 
 import requests
 
 from adapters.base import AdapterError, normalize_name
 from adapters.family_mart_tw import catalog as family_catalog
+from adapters.http_client import http_client
 
 API_URL = "https://stamp.family.com.tw/api/maps/MapProductInfo"
 PROJECT_CODE = "202106302"
@@ -54,13 +57,16 @@ def nearby_stock(
     timeout: float = 20,
     session: requests.Session | None = None,
     limit: int | None = None,
+    enrich: bool = True,
 ) -> list[dict]:
     """Return nearby stores with their near-expiry stock, nearest first.
 
     ``limit`` slices to the nearest stores before price enrichment,
-    so discarded stores cost no extra lookups.
+    so discarded stores cost no extra lookups.  ``enrich=False``
+    skips price lookups entirely (summaries for callers that merge
+    across chains and enrich only the final selection).
     """
-    http = session or requests
+    http = http_client(session)
     try:
         response = http.post(
             API_URL,
@@ -89,21 +95,38 @@ def nearby_stock(
     if limit is not None:
         stores = stores[:limit]
 
-    # Prices are not in this payload; fill them from the official
-    # retail-search API directly (see catalog.enrich_products).
-    # Enrichment is best-effort and never fails the stock query.
-    all_products = [
+    if enrich:
+        enrich_stores(stores, latitude, longitude, session=http)
+    return stores
+
+
+def enrich_stores(
+    stores: list[dict],
+    latitude: float | None = None,
+    longitude: float | None = None,
+    *,
+    session: requests.Session | None = None,
+) -> None:
+    """Fill prices on already-fetched stores, in place (fail-soft).
+
+    Prices are not in the stock payload; they come from the official
+    retail-search API directly (see catalog.enrich_products), under
+    that module's short enrichment deadline.  Used for the selected
+    store in ``store_stock`` and by the CLI's two-stage nearby flow.
+    """
+    products = [
         product
         for store in stores
-        for category in store["categories"]
-        for subcategory in category["subcategories"]
-        for product in subcategory["products"]
+        for category in store.get("categories") or []
+        for subcategory in category.get("subcategories") or []
+        for product in subcategory.get("products") or []
     ]
+    if not products:
+        return
     try:
-        family_catalog.enrich_products(all_products, session=http)
+        family_catalog.enrich_products(products, session=http_client(session))
     except Exception:  # pragma: no cover - enrich_products already fails soft
         pass
-    return stores
 
 
 def store_stock(
@@ -125,8 +148,13 @@ def store_stock(
     resolved through the catalog entry's coordinates + name back to
     the stock ``oldPKey`` entry.
     """
-    for store in nearby_stock(latitude, longitude, timeout=timeout, session=session):
+    # Scan unenriched: nearby payloads may list many stores, but only
+    # the matched one (below) pays for price enrichment.
+    for store in nearby_stock(
+        latitude, longitude, timeout=timeout, session=session, enrich=False
+    ):
         if store["store_id"] == store_id:
+            enrich_stores([store], latitude, longitude, session=session)
             return store
 
     try:
@@ -143,6 +171,7 @@ def store_stock(
             catalog_hit["longitude"],
             timeout=timeout,
             session=session,
+            enrich=False,
         ):
             if normalize_name(store.get("name") or "") == normalize_name(
                 catalog_hit.get("name") or ""
@@ -158,6 +187,7 @@ def store_stock(
                 )
                 if recomputed is not None:
                     store["distance_m"] = recomputed
+                enrich_stores([store], latitude, longitude, session=session)
                 return store
     return None
 
@@ -248,19 +278,46 @@ def search_stores(
     *,
     timeout: float = 20,
     session: requests.Session | None = None,
+    limit: int | None = None,
 ) -> list[dict]:
     """Nationwide keyword search with live stock merged near the reference.
 
     Store matching runs over the official online store list
     (``catalog.search_stores``), so a keyword can hit stores anywhere
-    in Taiwan.  Hits near the reference point are merged with one
-    ``nearby_stock`` call (matched by normalized store name, since
-    the directory's ``pkeynew`` is not always the stock ``oldPKey``)
-    to carry the same stock fields as ``nearby``; farther hits carry
-    the stock fields as ``None``/``[]`` rather than guessed zeros.
-    No hits -> ``[]`` without any stock query.
+    in Taiwan.  Hits are sorted by distance and sliced to ``limit``
+    *before* any stock is merged or enriched.  The nearby-stock call
+    runs concurrently with the directory search (independent
+    upstreams) and unenriched; only surviving near hits merge its
+    fields (matched by normalized store name, since the directory's
+    ``pkeynew`` is not always the stock ``oldPKey``), and only merged
+    hits are price-enriched.  Farther hits carry the stock fields as
+    ``None``/``[]`` rather than guessed zeros.
     """
-    http = session or requests
+    http = http_client(session)
+    # Nearby summary in a daemon thread: independent of the directory
+    # search, and discarded without joining when no hit needs it (a
+    # pool worker would still be joined at interpreter exit).
+    summary_box: dict = {}
+
+    def fetch_summary() -> None:
+        kwargs: dict = {}
+        try:
+            params = inspect.signature(nearby_stock).parameters
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            params = {}
+        if "enrich" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            kwargs["enrich"] = False
+        try:
+            summary_box["result"] = nearby_stock(
+                latitude, longitude, timeout=timeout, session=http, **kwargs
+            )
+        except BaseException as exc:  # merged stock is fail-soft
+            summary_box["error"] = exc
+
+    summary_thread = threading.Thread(target=fetch_summary, daemon=True)
+    summary_thread.start()
     hits = family_catalog.search_stores(keyword, session=http)
     if not hits:
         return []
@@ -269,6 +326,11 @@ def search_stores(
         hit["distance_m"] = _distance_m(
             latitude, longitude, hit.get("latitude"), hit.get("longitude")
         )
+    hits.sort(
+        key=lambda h: h["distance_m"] if h.get("distance_m") is not None else float("inf")
+    )
+    if limit is not None:
+        hits = hits[:limit]
 
     stock_by_name: dict[str, dict] = {}
     near = [
@@ -277,16 +339,15 @@ def search_stores(
         if hit.get("distance_m") is not None and hit["distance_m"] <= _SEARCH_MERGE_RADIUS_M
     ]
     if near:
-        try:
-            nearby = nearby_stock(
-                latitude, longitude, timeout=timeout, session=http
-            )
-        except FamilyMartError:
-            nearby = []
+        summary_thread.join()
+        nearby = (
+            [] if "error" in summary_box else summary_box.get("result") or []
+        )
         stock_by_name = {
             normalize_name(store.get("name") or ""): store for store in nearby
         }
 
+    merged: list[dict] = []
     for hit in hits:
         match = stock_by_name.get(normalize_name(hit.get("name") or ""))
         if match is not None:
@@ -301,10 +362,12 @@ def search_stores(
                 hit[field] = match.get(field)
             if match.get("distance_m") is not None:
                 hit["distance_m"] = match["distance_m"]
+            merged.append(hit)
         else:
             hit["total_qty"] = None
             hit["categories"] = []
             hit["discount_rate"] = DISCOUNT_RATE
             hit["stock_source"] = None
             hit["updated_at"] = None
+    enrich_stores(merged, latitude, longitude, session=http)
     return hits
