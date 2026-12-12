@@ -10,22 +10,39 @@ A maintainer-hosted token broker is already deployed and set as the CLI's
 bundled default, so end users need **no credentials at all**:
 
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install -e ".[dev]"
+# One-line install (uv tool; pipx works too):
+#   pipx install git+https://github.com/siuwai1999/duskdeal-cli
+uv tool install git+https://github.com/siuwai1999/duskdeal-cli
 
-.venv/bin/duskdeal nearby --address "高雄市鹽埕區大勇路106號"
-.venv/bin/duskdeal nearby --lat 25.033 --lng 121.565 --chain seven-eleven-tw
-.venv/bin/duskdeal store seven-eleven-tw 280121 --lat 25.033 --lng 121.565
-.venv/bin/duskdeal nearby --lat 25.033 --lng 121.565 --chain family-mart-tw
-.venv/bin/duskdeal search "松"
+duskdeal --version
+duskdeal doctor            # offline self-check; add --live to probe upstreams
+
+duskdeal nearby --address "高雄市鹽埕區大勇路106號" --limit 5 --compact
+duskdeal nearby --lat 25.033 --lng 121.565 --chain seven-eleven-tw
+duskdeal store seven-eleven-tw 280121 --lat 25.033 --lng 121.565
+duskdeal nearby --lat 25.033 --lng 121.565 --chain family-mart-tw
+duskdeal search "松"
 ```
 
-> **venv note:** create one venv per environment (host vs. container).
-> Never share a `.venv` directory across a bind mount between host and
-> container — its interpreter paths and Python versions differ. If
-> `python3 -m venv` fails with an ensurepip error, either
-> `sudo apt install python3-venv` first, or bootstrap pip with
-> `python3 -m venv --without-pip .venv` + `get-pip.py`.
+The base install only needs `requests` — no `pytest`, and no
+`cryptography` (the public-broker path above never touches it). The
+`cryptography` dependency is an optional extra needed only for local
+7-ELEVEN credentials (`setup login/import`, mall-credential token
+generation):
+
+```bash
+uv tool install "duskdeal-cli[seven-eleven]"   # from PyPI, once published
+# from this repo instead:
+uv tool install "duskdeal-cli[seven-eleven] @ git+https://github.com/siuwai1999/duskdeal-cli"
+```
+
+> **venv note (development only):** create one venv per environment
+> (host vs. container). Never share a `.venv` directory across a bind
+> mount between host and container — its interpreter paths and Python
+> versions differ. If `python3 -m venv` fails with an ensurepip error,
+> either `sudo apt install python3-venv` first, or bootstrap pip with
+> `python3 -m venv --without-pip .venv` + `get-pip.py`. Contributors:
+> `python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"`.
 
 ## How 7-ELEVEN live stock works
 
@@ -140,6 +157,13 @@ duskdeal store family-mart-tw 019399 --address "高雄市鹽埕區大仁路59號
 # Search stores by name/address keyword (nationwide directory match;
 # hits near the reference point also carry live stock fields)
 duskdeal search "松" [--chain all] [--lat .. --lng ..] [--address ..] [--limit N]
+
+# Token-saving output flags (all three commands above):
+#   --compact       strip picture_url + latitude/longitude
+#   --no-pictures   strip picture_url only
+
+# Install self-check (offline; --live probes both upstreams)
+duskdeal doctor [--live]
 
 # Credential setup / status
 duskdeal setup login        # interactive web login (GID only, see above)

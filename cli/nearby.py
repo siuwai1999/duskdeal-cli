@@ -26,6 +26,7 @@ from cli.geocode import (
     resolve_coordinates,
 )
 from output.json import emit, emit_error
+from output.slim import slim_payload
 
 
 def _non_negative_int(value: str) -> int:
@@ -53,6 +54,14 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument(
         "--limit", type=_non_negative_int, default=None,
         help="max stores to return (0 returns empty without querying)",
+    )
+    parser.add_argument(
+        "--compact", action="store_true",
+        help="strip picture_url and coordinates to save tokens",
+    )
+    parser.add_argument(
+        "--no-pictures", action="store_true",
+        help="strip picture_url fields",
     )
     parser.set_defaults(func=run)
 
@@ -139,10 +148,11 @@ def run(args: argparse.Namespace) -> int:
     if args.limit is not None:
         stores = stores[: args.limit]
 
-    emit({
+    emit(slim_payload({
         "command": "nearby",
         "query": query,
         "stores": stores,
         "warnings": warnings,
-    })
+    }, compact=getattr(args, "compact", False),
+        no_pictures=getattr(args, "no_pictures", False)))
     return 0

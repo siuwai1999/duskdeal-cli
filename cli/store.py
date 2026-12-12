@@ -21,6 +21,7 @@ from cli.geocode import (
     validate_lat_lng,
 )
 from output.json import emit, emit_error
+from output.slim import slim_payload
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -47,6 +48,14 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "--address",
         help="address to geocode into coordinates near the store "
         "(overrides --lat/--lng)",
+    )
+    parser.add_argument(
+        "--compact", action="store_true",
+        help="strip picture_url and coordinates to save tokens",
+    )
+    parser.add_argument(
+        "--no-pictures", action="store_true",
+        help="strip picture_url fields",
     )
     parser.set_defaults(func=run)
 
@@ -95,5 +104,9 @@ def run(args: argparse.Namespace) -> int:
         emit_error("store_not_found", detail)
         return 1
 
-    emit({"command": "store", "store": store, "warnings": warnings})
+    emit(slim_payload(
+        {"command": "store", "store": store, "warnings": warnings},
+        compact=getattr(args, "compact", False),
+        no_pictures=getattr(args, "no_pictures", False),
+    ))
     return 0

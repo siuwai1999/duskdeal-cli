@@ -51,3 +51,11 @@ def test_search_command_works(fake_adapter, capsys):
     assert data["command"] == "search"
     assert isinstance(data["stores"], list)
     assert data["stores"][0]["name"] == "Fake 鹽埕 Store"
+
+
+def test_version_flag(capsys):
+    parser = build_parser()
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["--version"])
+    assert excinfo.value.code == 0
+    assert capsys.readouterr().out.startswith("duskdeal")

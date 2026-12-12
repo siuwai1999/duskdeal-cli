@@ -465,7 +465,8 @@ def _resolve_member_token() -> str:
     if not _crypto_available():
         raise SevenElevenAuthError(
             "the 'cryptography' package is required to generate a "
-            "7-ELEVEN member token from mall credentials"
+            "7-ELEVEN member token from mall credentials; install the "
+            "'seven-eleven' extra ('duskdeal-cli[seven-eleven]')"
         )
     return _generate_mid_v(
         credentials["mall_key"], credentials["mid"], credentials["gid"]
@@ -707,15 +708,16 @@ def decrypt_member_token(member_token: str, mall_key: str | None = None) -> dict
     :class:`SevenElevenAuthError` on failure; payload values are never
     logged by this module.
     """
+    if not _crypto_available():
+        raise SevenElevenAuthError(
+            "the 'cryptography' package is required to import a member token; "
+            "install the 'seven-eleven' extra ('duskdeal-cli[seven-eleven]')"
+        )
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     key = mall_key or get_mall_key()
     if not key:
         raise SevenElevenAuthError("no mall key available (env, mall.env or bundled)")
-    if not _crypto_available():
-        raise SevenElevenAuthError(
-            "the 'cryptography' package is required to import a member token"
-        )
     value = normalize_member_token(member_token)
     try:
         ciphertext = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))

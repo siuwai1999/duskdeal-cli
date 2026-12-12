@@ -1,0 +1,45 @@
+---
+name: duskdeal
+description: 使用 duskdeal CLI 查台灣超商即期折價與庫存。當使用者問「附近有什麼折價／i珍食／友善食光」、「哪間 7-11／全家有便宜的東西」、想找門市門市名／地址或單店明細時，用這個 skill 透過 shell 執行 `duskdeal` 指令並解讀其 JSON 輸出。
+---
+
+# duskdeal：超商折價查詢 CLI
+
+透過 shell 執行 `duskdeal`，所有指令輸出單一 JSON（`schema_version: 1`）到 stdout，錯誤到 stderr 並以非零 exit 結束。先確認安裝：`duskdeal --version && duskdeal doctor`；未安裝時請使用者執行 `uv tool install git+https://github.com/siuwai1999/duskdeal-cli`（pipx 亦可）。
+
+## 指令選擇
+
+| 使用者需求 | 指令 |
+|---|---|
+| 附近有什麼折價 | `duskdeal nearby --address "<地址>" --limit 5 --compact`，或 `--lat/--lng` |
+| 某間門市的品名明細 | `duskdeal store <chain> <store_id> --lat .. --lng ..`（先 nearby/search 拿到 store_id） |
+| 用店名／地址關鍵字找門市（全台目錄） | `duskdeal search "<關鍵字>"` |
+
+chain：`seven-eleven-tw`、`family-mart-tw`、`all`（預設 all）。
+
+## 省 token 的用量紀律
+
+- 一律加 `--limit`：`nearby` 建議 5、`search` 建議 5–10。`nearby` 預設不限制筆數，一次可回幾十家門市，非常燒 token。
+- AI 讀取時一律加 `--compact`（移除 `picture_url` 與經緯度）；只需去圖時用 `--no-pictures`。`picture_url` 對文字回答無用。
+- 先 `--limit 5` 粗查，有興趣再對該門市跑 `store` 看品名，不要一次展開所有門市明細。
+
+## 語意陷阱（help 看不到）
+
+- **`search` 的 `total_qty: null` 是「沒查庫存」，不是 0。** `search` 是全台目錄比對，只有參考座標 3 公里內的命中才合併即時庫存；遠方命中的 `total_qty`、`categories`、`updated_at` 皆 null/空，那表示未查詢，不得向使用者說「沒貨」。
+- **7-11 的 `nearby` 只有分類數量，沒有品名。** 要列出商品名稱/價格，必須再對該店跑 `duskdeal store seven-eleven-tw <store_id> --lat .. --lng ..`。全家 `nearby` 即含品名。
+- **折扣時段（Asia/Taipei）**：7-11 i珍食 65折 10:00–17:00 與 20:00–03:00、8折 19:00–19:59，其餘時段 `discount_rate` 與折後價為 `null`（不是猜測值，照實呈現）；全家友善食光 17:00 起釋出、固定 7折（`discount_rate: 0.7`）。
+- **`updated_at` 兩家意義不同**：7-11 是本次查詢的當下時間（台北時間）即「查到的時刻」；全家是上游 `updateDate`（門市資料更新時間）。引用時分開說明。
+- **庫存易變**：數量是查詢當下快照，回答時務必提醒使用者「庫存可能已變動，建議前往前再確認」。
+- exit code：0 成功（含部分門市警告在 `warnings`）、1 找不到地址/門市、2 上游錯誤（`upstream_error`，已查到的部分結果不會回傳）。`--limit 0` 為不查上游直接回空結果，exit 0。
+
+## 範例流程
+
+使用者：「鹽埕區附近有什麼 i珍食？」
+
+```bash
+duskdeal nearby --address "高雄市鹽埕區大勇路106號" --chain seven-eleven-tw --limit 5 --compact
+# 從結果挑最近一家的 store_id，再查品名：
+duskdeal store seven-eleven-tw <store_id> --address "高雄市鹽埕區大勇路106號" --compact
+```
+
+回答時以「門市名 + 距離 + 分類/品名 + 折扣率（若有）」呈現，並附上 updated_at 與庫存易變提醒。
