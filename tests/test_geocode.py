@@ -150,6 +150,20 @@ def test_nearby_address_is_geocoded_and_reported(fake_adapter, monkeypatch, caps
     assert data["stores"][0]["query_lat"] == 22.6247842
 
 
+def test_nearby_invalid_coordinates_rejected_without_upstream(fake_adapter, monkeypatch, capsys):
+    def boom(*a, **kw):
+        raise AssertionError("upstream must not be called for invalid coords")
+
+    monkeypatch.setattr(registry.get("fake-tw").stock, "nearby_stock", boom)
+    assert main([
+        "nearby", "--chain", "fake-tw", "--lat", "999", "--lng", "999",
+    ]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    err = json.loads(captured.err)
+    assert err["error"]["code"] == "invalid_coordinates"
+
+
 def test_nearby_without_coords_or_address_is_error(fake_adapter, capsys):
     assert main(["nearby", "--chain", "fake-tw"]) == 2
     captured = capsys.readouterr()

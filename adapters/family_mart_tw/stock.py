@@ -14,9 +14,11 @@ endpoint in some environments, so this adapter uses ``requests``.
 
 from __future__ import annotations
 
+import math
+
 import requests
 
-from adapters.base import AdapterError
+from adapters.base import AdapterError, normalize_name
 from adapters.family_mart_tw import catalog as family_catalog
 
 API_URL = "https://stamp.family.com.tw/api/maps/MapProductInfo"
@@ -51,8 +53,13 @@ def nearby_stock(
     *,
     timeout: float = 20,
     session: requests.Session | None = None,
+    limit: int | None = None,
 ) -> list[dict]:
-    """Return nearby stores with their near-expiry stock, nearest first."""
+    """Return nearby stores with their near-expiry stock, nearest first.
+
+    ``limit`` slices to the nearest stores before price enrichment,
+    so discarded stores cost no extra lookups.
+    """
     http = session or requests
     try:
         response = http.post(
@@ -79,6 +86,8 @@ def nearby_stock(
 
     stores = [_normalize_store(store) for store in payload["data"]]
     stores.sort(key=lambda store: store["distance_m"] if store["distance_m"] is not None else float("inf"))
+    if limit is not None:
+        stores = stores[:limit]
 
     # Prices are not in this payload; fill them from the official
     # retail-search API directly (see catalog.enrich_products).
@@ -166,4 +175,96 @@ def _normalize_store(store: dict) -> dict:
         "discount_rate": DISCOUNT_RATE,
         "total_qty": sum(category["qty"] for category in categories),
         "categories": categories,
+        "stock_source": "live",
     }
+
+
+def _distance_m(lat, lng, store_lat, store_lng) -> float | None:
+    if store_lat is None or store_lng is None:
+        return None
+    try:
+        lat1, lon1 = float(lat), float(lng)
+        lat2, lon2 = float(store_lat), float(store_lng)
+    except (TypeError, ValueError):
+        return None
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(lat1))
+        * math.cos(math.radians(lat2))
+        * math.sin(dlon / 2) ** 2
+    )
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    return round(6371 * c * 1000, 1)
+
+
+# Hits within this distance of the reference point get live stock
+# merged in (one nearby query); farther hits keep directory fields
+# with null stock fields instead of paying for a stock lookup.
+_SEARCH_MERGE_RADIUS_M = 3000.0
+
+
+def search_stores(
+    keyword: str,
+    latitude: float,
+    longitude: float,
+    *,
+    timeout: float = 20,
+    session: requests.Session | None = None,
+) -> list[dict]:
+    """Nationwide keyword search with live stock merged near the reference.
+
+    Store matching runs over the official online store list
+    (``catalog.search_stores``), so a keyword can hit stores anywhere
+    in Taiwan.  Hits near the reference point are merged with one
+    ``nearby_stock`` call (matched by normalized store name, since
+    the directory's ``pkeynew`` is not always the stock ``oldPKey``)
+    to carry the same stock fields as ``nearby``; farther hits carry
+    the stock fields as ``None``/``[]`` rather than guessed zeros.
+    No hits -> ``[]`` without any stock query.
+    """
+    http = session or requests
+    hits = family_catalog.search_stores(keyword, session=http)
+    if not hits:
+        return []
+
+    for hit in hits:
+        hit["distance_m"] = _distance_m(
+            latitude, longitude, hit.get("latitude"), hit.get("longitude")
+        )
+
+    stock_by_name: dict[str, dict] = {}
+    near = [
+        hit
+        for hit in hits
+        if hit.get("distance_m") is not None and hit["distance_m"] <= _SEARCH_MERGE_RADIUS_M
+    ]
+    if near:
+        try:
+            nearby = nearby_stock(
+                latitude, longitude, timeout=timeout, session=http
+            )
+        except FamilyMartError:
+            nearby = []
+        stock_by_name = {
+            normalize_name(store.get("name") or ""): store for store in nearby
+        }
+
+    for hit in hits:
+        match = stock_by_name.get(normalize_name(hit.get("name") or ""))
+        if match is not None:
+            for field in (
+                "total_qty", "categories", "discount_rate",
+                "stock_source", "updated_at",
+            ):
+                hit[field] = match.get(field)
+            if match.get("distance_m") is not None:
+                hit["distance_m"] = match["distance_m"]
+        else:
+            hit["total_qty"] = None
+            hit["categories"] = []
+            hit["discount_rate"] = DISCOUNT_RATE
+            hit["stock_source"] = None
+            hit["updated_at"] = None
+    return hits

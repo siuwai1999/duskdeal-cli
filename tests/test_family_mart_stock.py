@@ -96,6 +96,8 @@ def test_nearby_stock_normalizes_and_filters_zero_qty():
     assert store["store_id"] == "007122"
     assert store["distance_m"] == 70.2
     assert store["discount_rate"] == 0.7
+    assert store["stock_source"] == "live"
+    assert "phone" not in store
     assert store["total_qty"] == 3
     products = store["categories"][0]["subcategories"][0]["products"]
     # Price comes from the direct retail-search lookup: 35 -> 7折 = 25
@@ -112,6 +114,40 @@ def test_store_stock_matches_by_id():
     session = FakeSession(PAYLOAD)
     assert store_stock("007122", 22.62477, 120.28468, session=session)["name"] == "全家高雄大仁店"
     assert store_stock("999999", 22.62477, 120.28468, session=session) is None
+
+
+def test_search_stores_merges_live_stock(monkeypatch):
+    """Nationwide directory hits near the reference point carry the
+    same stock fields as nearby; far hits carry null stock fields."""
+    from adapters.family_mart_tw import stock as family_stock
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "search_stores",
+        lambda keyword, session=None: [
+            {"store_id": "022915", "name": "全家高雄大仁店",
+             "address": "高雄市鹽埕區大仁路59號",
+             "latitude": 22.625015, "longitude": 120.285308,
+             "chain": "family-mart-tw"},
+            {"store_id": "999999", "name": "全家台北店",
+             "address": "台北市信義路1號",
+             "latitude": 25.033, "longitude": 121.565,
+             "chain": "family-mart-tw"},
+        ],
+    )
+
+    hits = family_stock.search_stores(
+        "大仁", 22.62477, 120.28468, session=FakeSession(PAYLOAD)
+    )
+    by_name = {h["name"]: h for h in hits}
+    near = by_name["全家高雄大仁店"]
+    assert near["total_qty"] == 3
+    assert near["categories"] and near["stock_source"] == "live"
+    assert near["discount_rate"] == 0.7
+
+    far = by_name["全家台北店"]
+    assert far["total_qty"] is None
+    assert far["categories"] == []
+    assert far["stock_source"] is None
 
 
 def test_unexpected_payload_raises():

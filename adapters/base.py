@@ -122,12 +122,20 @@ class Adapter:
 
     # -- stock queries -------------------------------------------------
 
-    def nearby(self, latitude: float, longitude: float) -> tuple[list[dict], list[str]]:
-        """Return ``(stores, warnings)``; raises :class:`AdapterError`."""
+    def nearby(
+        self, latitude: float, longitude: float, limit: int | None = None
+    ) -> tuple[list[dict], list[str]]:
+        """Return ``(stores, warnings)``; raises :class:`AdapterError`.
+
+        ``limit`` is forwarded to the stock query so adapters can
+        slice to the nearest stores *before* per-store enrichment
+        (address/price lookups), instead of enriching everything and
+        discarding most of it.
+        """
         hook: Callable | None = getattr(self.stock, "nearby_with_warnings", None)
         if hook is not None:
             return hook(latitude, longitude)
-        return self.stock.nearby_stock(latitude, longitude), []
+        return self.stock.nearby_stock(latitude, longitude, limit=limit), []
 
     def store_detail(
         self,

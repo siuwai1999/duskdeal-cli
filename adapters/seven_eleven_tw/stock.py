@@ -90,15 +90,17 @@ def nearby_stock(
     *,
     timeout: float = DEFAULT_TIMEOUT,
     session: requests.Session | None = None,
+    limit: int | None = None,
 ) -> list[dict]:
     """Return nearby stores with their near-expiry stock, nearest first.
 
     Live LoveFood API only; raises :class:`SevenElevenError` when no
-    live credentials are configured or the call fails.
+    live credentials are configured or the call fails.  ``limit``
+    slices to the nearest stores before address/price enrichment.
     """
     _require_live_credentials()
     http = session or requests
-    return _nearby_stock_live(latitude, longitude, http, timeout)
+    return _nearby_stock_live(latitude, longitude, http, timeout, limit=limit)
 
 
 def store_stock(
@@ -185,6 +187,77 @@ def store_with_warnings(
         raise SevenElevenError(str(exc)) from exc
 
     return store, warnings
+
+
+# Hits within this distance of the reference point get live stock
+# merged in (one nearby query); farther hits keep directory fields
+# with null stock fields instead of paying for a stock lookup.
+_SEARCH_MERGE_RADIUS_M = 3000.0
+
+
+def search_stores(
+    keyword: str,
+    latitude: float,
+    longitude: float,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    session: requests.Session | None = None,
+) -> list[dict]:
+    """Nationwide keyword search with live stock merged near the reference.
+
+    Store matching runs over the official store-by-address API, so a
+    keyword can hit stores anywhere in Taiwan.  Hits near the
+    reference point are merged with one nearby-stock query to carry
+    the same stock fields as ``nearby``; farther hits carry the
+    stock fields as ``None``/``[]`` rather than guessed zeros.  No
+    hits -> ``[]`` without any stock query.  Raises
+    :class:`SevenElevenError` when the store search itself fails.
+    """
+    http = session or requests
+    hits = stores_by_keyword(keyword, timeout=timeout, session=http)
+    if not hits:
+        return []
+
+    for hit in hits:
+        hit["distance_m"] = _distance_m(
+            latitude, longitude, hit.get("latitude"), hit.get("longitude")
+        )
+
+    stock_by_id: dict[str, dict] = {}
+    near = [
+        hit
+        for hit in hits
+        if hit.get("distance_m") is not None and hit["distance_m"] <= _SEARCH_MERGE_RADIUS_M
+    ]
+    if near:
+        try:
+            # fill_info=False: hits already carry address/coords from
+            # the store search; nearby summaries only add stock fields.
+            nearby = _nearby_stock_live(
+                latitude, longitude, http, timeout, fill_info=False
+            )
+        except Exception:
+            nearby = []
+        stock_by_id = {store["store_id"]: store for store in nearby}
+
+    rate = seven_catalog.current_discount_rate()
+    for hit in hits:
+        match = stock_by_id.get(hit["store_id"])
+        if match is not None:
+            for field in (
+                "total_qty", "categories", "discount_rate",
+                "stock_source", "updated_at",
+            ):
+                hit[field] = match.get(field)
+            if match.get("distance_m") is not None:
+                hit["distance_m"] = match["distance_m"]
+        else:
+            hit["total_qty"] = None
+            hit["categories"] = []
+            hit["discount_rate"] = rate
+            hit["stock_source"] = None
+            hit["updated_at"] = None
+    return hits
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +398,9 @@ def _enrich_store_prices(stores: list[dict], http) -> None:
         pass
 
 
-def _nearby_stock_live(latitude, longitude, http, timeout) -> list[dict]:
+def _nearby_stock_live(
+    latitude, longitude, http, timeout, limit: int | None = None, fill_info: bool = True
+) -> list[dict]:
     location = {"Latitude": latitude, "Longitude": longitude}
     payload = _post_live(
         NEARBY_STORE_LIST_PATH,
@@ -346,27 +421,53 @@ def _nearby_stock_live(latitude, longitude, http, timeout) -> list[dict]:
         for item in items
         if isinstance(item, dict)
     ]
-    _fill_store_info(stores, latitude, longitude, http, timeout)
     stores.sort(
         key=lambda s: s["distance_m"] if s["distance_m"] is not None else float("inf")
     )
+    if limit is not None:
+        stores = stores[:limit]
+    if fill_info:
+        _fill_store_info(stores, latitude, longitude, http, timeout)
+        stores.sort(
+            key=lambda s: s["distance_m"] if s["distance_m"] is not None else float("inf")
+        )
     _enrich_store_prices(stores, http)
     return stores
 
 
-def _store_stock_live(store_id, latitude, longitude, http, timeout) -> dict:
-    payload = _post_live(
-        STORE_DETAIL_PATH,
-        {
-            "StoreNo": store_id,
-            "CurrentLocation": {"Latitude": latitude, "Longitude": longitude},
-        },
-        http,
-        timeout,
-    )
+def _store_exists(store_id, http, timeout) -> bool | None:
+    """True/False whether the store number exists; None when unknown
+    (the existence check itself failed, so callers keep the original
+    upstream error instead of masking it as not-found)."""
+    try:
+        found = stores_by_keyword(str(store_id), timeout=timeout, session=http)
+    except Exception:
+        return None
+    return any(s.get("store_id") == str(store_id) for s in found)
+
+
+def _store_stock_live(store_id, latitude, longitude, http, timeout) -> dict | None:
+    try:
+        payload = _post_live(
+            STORE_DETAIL_PATH,
+            {
+                "StoreNo": store_id,
+                "CurrentLocation": {"Latitude": latitude, "Longitude": longitude},
+            },
+            http,
+            timeout,
+        )
+    except SevenElevenError:
+        # A nonexistent store number fails upstream with a generic
+        # message; distinguish it so callers get store_not_found.
+        if _store_exists(store_id, http, timeout) is False:
+            return None
+        raise
     element = payload.get("element") or {}
     item = element.get("StoreStockItem") if isinstance(element, dict) else None
     if not isinstance(item, dict):
+        if _store_exists(store_id, http, timeout) is False:
+            return None
         raise SevenElevenError(
             "7-ELEVEN store detail response did not contain StoreStockItem"
         )
@@ -403,6 +504,8 @@ def _normalize_live_store(item: dict, latitude, longitude, discount_rate) -> dic
     distance_m = _as_number(item.get("Distance"))
     if distance_m is None:
         distance_m = _distance_m(latitude, longitude, store_latitude, store_longitude)
+    elif distance_m is not None:
+        distance_m = round(distance_m, 1)
 
     total_qty = _as_number(item.get("RemainingQty"))
     if total_qty is None:
@@ -444,9 +547,10 @@ def _normalize_live_categories(raw_categories) -> list[dict]:
             qty = _as_number(raw_product.get("RemainingQty"))
             if qty is None or qty <= 0:
                 continue
+            raw_code = raw_product.get("ItemCode") or raw_product.get("code")
             products.append(
                 {
-                    "code": str(raw_product.get("ItemCode") or raw_product.get("code") or ""),
+                    "code": str(raw_code) if raw_code else None,
                     "name": raw_product.get("ItemName") or "",
                     "qty": int(qty),
                     # Filled by catalog.enrich_products after normalization.

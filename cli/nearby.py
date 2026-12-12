@@ -4,6 +4,12 @@ Chain-agnostic: the chains offered and dispatched come from
 ``adapters.registry``, so adding a chain needs no change here.
 The location can be given as ``--lat/--lng`` or as ``--address``
 (resolved online to coordinates; see ``cli.geocode``).
+
+Failure semantics: if every selected chain fails upstream, the
+command emits a single error JSON on stderr and exits 2 (so scripts
+can distinguish "upstream down" from "no stock").  Partial failures
+(some chain succeeded) stay exit 0 with per-chain `error:` warnings
+in the success payload.
 """
 
 from __future__ import annotations
@@ -12,8 +18,20 @@ import argparse
 
 from adapters import registry
 from adapters.base import AdapterError
-from cli.geocode import AddressNotFoundError, GeocodeError, resolve_coordinates
+from cli.geocode import (
+    AddressNotFoundError,
+    GeocodeError,
+    InvalidCoordinatesError,
+    resolve_coordinates,
+)
 from output.json import emit, emit_error
+
+
+def _non_negative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"limit must be >= 0, got {value}")
+    return number
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -31,7 +49,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         default="all",
         help="convenience store chain (default: all)",
     )
-    parser.add_argument("--limit", type=int, default=None, help="max stores to return")
+    parser.add_argument(
+        "--limit", type=_non_negative_int, default=None,
+        help="max stores to return (0 returns empty without querying)",
+    )
     parser.set_defaults(func=run)
 
 
@@ -43,6 +64,9 @@ def run(args: argparse.Namespace) -> int:
     except AddressNotFoundError as exc:
         emit_error("address_not_found", str(exc))
         return 1
+    except InvalidCoordinatesError as exc:
+        emit_error("invalid_coordinates", str(exc))
+        return 2
     except GeocodeError as exc:
         emit_error("upstream_error", str(exc))
         return 2
@@ -54,8 +78,23 @@ def run(args: argparse.Namespace) -> int:
         return 2
     args.lat, args.lng = coords
 
+    query = {"lat": args.lat, "lng": args.lng, "chain": args.chain}
+    if getattr(args, "address", None):
+        query["address"] = args.address
+
+    if args.limit == 0:
+        emit({
+            "command": "nearby",
+            "query": query,
+            "stores": [],
+            "warnings": [],
+        })
+        return 0
+
     warnings: list[str] = []
+    failures: list[str] = []
     stores: list[dict] = []
+    successes = 0
 
     selected = (
         registry.all_adapters()
@@ -64,13 +103,20 @@ def run(args: argparse.Namespace) -> int:
     )
     for adapter in selected:
         try:
-            chain_stores, chain_warnings = adapter.nearby(args.lat, args.lng)
+            chain_stores, chain_warnings = adapter.nearby(
+                args.lat, args.lng, limit=args.limit
+            )
         except AdapterError as exc:
-            emit_error("upstream_error", str(exc))
+            failures.append(f"{adapter.display_name}: {exc}")
             warnings.append(f"{adapter.display_name} error: {exc}")
             continue
+        successes += 1
         stores.extend(chain_stores)
         warnings.extend(chain_warnings)
+
+    if successes == 0:
+        emit_error("upstream_error", "; ".join(failures))
+        return 2
 
     # Merge chains by distance before limiting, so `--chain all
     # --limit N` returns the N nearest stores overall instead of
@@ -84,9 +130,6 @@ def run(args: argparse.Namespace) -> int:
     if args.limit is not None:
         stores = stores[: args.limit]
 
-    query = {"lat": args.lat, "lng": args.lng, "chain": args.chain}
-    if getattr(args, "address", None):
-        query["address"] = args.address
     emit({
         "command": "nearby",
         "query": query,

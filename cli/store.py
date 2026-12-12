@@ -13,7 +13,13 @@ import argparse
 
 from adapters import registry
 from adapters.base import AdapterError, MissingCoordinatesError
-from cli.geocode import AddressNotFoundError, GeocodeError, resolve_coordinates
+from cli.geocode import (
+    AddressNotFoundError,
+    GeocodeError,
+    InvalidCoordinatesError,
+    resolve_coordinates,
+    validate_lat_lng,
+)
 from output.json import emit, emit_error
 
 
@@ -51,6 +57,12 @@ def run(args: argparse.Namespace) -> int:
     # An explicit address resolves to coordinates up front; when it is
     # absent, lat/lng pass through untouched so each adapter keeps its
     # own missing-coordinates policy (required vs. defaulted).
+    if not getattr(args, "address", None):
+        try:
+            validate_lat_lng(args.lat, args.lng)
+        except InvalidCoordinatesError as exc:
+            emit_error("invalid_coordinates", str(exc))
+            return 2
     if getattr(args, "address", None):
         try:
             coords = resolve_coordinates(args.address, args.lat, args.lng)

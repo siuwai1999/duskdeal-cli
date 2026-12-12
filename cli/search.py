@@ -1,8 +1,18 @@
-"""``duskdeal search`` — find stores or products by keyword.
+"""``duskdeal search`` — find stores by name/address keyword.
 
 Chain-agnostic: the chains offered and searched come from
 ``adapters.registry`` (each adapter's ``search`` hook, or the default
 nearby-stock keyword filter), so adding a chain needs no change here.
+
+Search semantics: matching runs over each chain's official store
+directory (nationwide), sorted by distance from the reference point
+(``--lat/--lng`` defaults, or ``--address`` geocoded online).  Hits
+near the reference point also carry live stock fields merged from
+one nearby-stock query; farther hits carry null stock fields.
+
+Failure semantics: if every selected chain fails upstream, the
+command emits a single error JSON on stderr and exits 2.  Partial
+failures stay exit 0 with warnings in the success payload.
 """
 
 from __future__ import annotations
@@ -11,12 +21,27 @@ import argparse
 
 from adapters import registry
 from adapters.base import AdapterError
-from cli.geocode import AddressNotFoundError, GeocodeError, resolve_coordinates
+from cli.geocode import (
+    AddressNotFoundError,
+    GeocodeError,
+    InvalidCoordinatesError,
+    resolve_coordinates,
+)
 from output.json import emit, emit_error
 
 
+def _non_negative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"limit must be >= 0, got {value}")
+    return number
+
+
 def register(subparsers: argparse._SubParsersAction) -> None:
-    parser = subparsers.add_parser("search", help="search stores by name or address")
+    parser = subparsers.add_parser(
+        "search",
+        help="search stores by name or address (nationwide; live stock merged near the reference point)",
+    )
     parser.add_argument("keyword", help="search keyword for store name or address")
     parser.add_argument(
         "--chain",
@@ -43,9 +68,9 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     parser.add_argument(
         "--limit",
-        type=int,
+        type=_non_negative_int,
         default=10,
-        help="maximum number of stores to return (default: 10)",
+        help="maximum number of stores to return (default: 10; 0 returns empty without querying)",
     )
     parser.set_defaults(func=run)
 
@@ -55,7 +80,8 @@ def _distance_key(store: dict) -> float:
     return distance if isinstance(distance, (int, float)) else float("inf")
 
 
-def _collect(args: argparse.Namespace) -> list[dict]:
+def _collect(args: argparse.Namespace) -> tuple[list[dict], list[str], bool]:
+    """Return (stores, failure_warnings, all_failed)."""
     keyword_lower = args.keyword.lower().strip()
 
     selected = (
@@ -65,21 +91,25 @@ def _collect(args: argparse.Namespace) -> list[dict]:
     )
 
     all_stores: list[dict] = []
+    failures: list[str] = []
+    successes = 0
     for adapter in selected:
         try:
             all_stores.extend(adapter.search(keyword_lower, args.lat, args.lng))
-        except AdapterError:
+            successes += 1
+        except AdapterError as exc:
+            failures.append(f"{adapter.display_name}: {exc}")
             continue
 
     all_stores.sort(key=_distance_key)
 
     if args.limit is not None:
         all_stores = all_stores[: args.limit]
-    return all_stores
+    return all_stores, failures, successes == 0
 
 
-def run(args: argparse.Namespace) -> int:
-    """Search for stores by keyword and return nearby discounted items."""
+def _resolve_ref_coords(args: argparse.Namespace) -> int | None:
+    """Resolve --address into args.lat/lng; return exit code on failure."""
     try:
         coords = resolve_coordinates(
             getattr(args, "address", None), args.lat, args.lng
@@ -87,20 +117,46 @@ def run(args: argparse.Namespace) -> int:
     except AddressNotFoundError as exc:
         emit_error("address_not_found", str(exc))
         return 1
+    except InvalidCoordinatesError as exc:
+        emit_error("invalid_coordinates", str(exc))
+        return 2
     except GeocodeError as exc:
         emit_error("upstream_error", str(exc))
         return 2
     if coords is not None:
         args.lat, args.lng = coords
+    return None
+
+
+def run(args: argparse.Namespace) -> int:
+    """Search for stores by keyword and return nearby discounted items."""
+    exit_code = _resolve_ref_coords(args)
+    if exit_code is not None:
+        return exit_code
 
     query = {"keyword": args.keyword, "chain": args.chain, "lat": args.lat, "lng": args.lng}
     if getattr(args, "address", None):
         query["address"] = args.address
+
+    if args.limit == 0:
+        emit({
+            "command": "search",
+            "query": query,
+            "stores": [],
+            "warnings": [],
+        })
+        return 0
+
+    stores, failures, all_failed = _collect(args)
+    if all_failed:
+        emit_error("upstream_error", "; ".join(failures))
+        return 2
+
     emit({
         "command": "search",
         "query": query,
-        "stores": _collect(args),
-        "warnings": [],
+        "stores": stores,
+        "warnings": failures,
     })
     return 0
 
@@ -120,13 +176,20 @@ def search_stores_by_keyword(
         chain: Store chain id (registered chains or "all")
         lat: Reference latitude
         lng: Reference longitude
-        limit: Maximum number of results
+        limit: Maximum number of results (must be >= 0)
         address: Address to geocode into the reference coordinates
             (overrides lat/lng when given)
 
     Returns:
         List of store dictionaries with near-expiry stock info
+
+    Raises:
+        ValueError: negative limit
+        AdapterError: every selected chain failed upstream
+        cli.geocode.GeocodeError: address geocoding failed
     """
+    if limit < 0:
+        raise ValueError(f"limit must be >= 0, got {limit}")
     args = argparse.Namespace(
         keyword=keyword, chain=chain, lat=lat, lng=lng, limit=limit,
         address=address,
@@ -134,4 +197,9 @@ def search_stores_by_keyword(
     coords = resolve_coordinates(address, lat, lng)
     if coords is not None:
         args.lat, args.lng = coords
-    return _collect(args)
+    if limit == 0:
+        return []
+    stores, failures, all_failed = _collect(args)
+    if all_failed:
+        raise AdapterError("; ".join(failures))
+    return stores

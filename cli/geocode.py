@@ -31,6 +31,25 @@ class AddressNotFoundError(GeocodeError):
     """No coordinates could be found for the given address."""
 
 
+class InvalidCoordinatesError(ValueError):
+    """Explicit --lat/--lng are outside their valid ranges."""
+
+
+def validate_lat_lng(latitude: float | None, longitude: float | None) -> None:
+    """Raise InvalidCoordinatesError for out-of-range coordinates.
+
+    Some upstreams answer garbage coordinates with a successful
+    empty result; validating at the CLI boundary keeps "invalid
+    input" distinguishable from "no stock there".
+    """
+    if latitude is not None and not (-90 <= latitude <= 90):
+        raise InvalidCoordinatesError(f"invalid latitude: {latitude} (must be -90..90)")
+    if longitude is not None and not (-180 <= longitude <= 180):
+        raise InvalidCoordinatesError(
+            f"invalid longitude: {longitude} (must be -180..180)"
+        )
+
+
 def _query_variants(address: str) -> list[str]:
     """Query spellings to try, in order.
 
@@ -141,6 +160,7 @@ def resolve_coordinates(
     """
     if address is not None and str(address).strip():
         return geocode_address(str(address), session=session)
+    validate_lat_lng(latitude, longitude)
     if latitude is None or longitude is None:
         return None
     return float(latitude), float(longitude)

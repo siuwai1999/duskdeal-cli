@@ -418,7 +418,7 @@ def test_nearby_live_normalizes_without_cf_worker(monkeypatch):
     products = category["subcategories"][0]["products"]
     # qty 0 filtered; price enrichment fails soft against the fake session.
     assert products == [{
-        "code": "", "name": "鮭魚飯糰", "qty": 2,
+        "code": None, "name": "鮭魚飯糰", "qty": 2,
         "price": None, "discounted_price": None, "picture_url": None,
     }]
 
@@ -605,3 +605,70 @@ def test_live_401_reexchanges_when_refresh_fails(monkeypatch):
     assert http.exchange_count == 2  # initial + forced re-exchange
     assert len(http.posts_to("GetStoreDetail")) == 2
     http.assert_no_cf_worker()
+
+
+def test_search_stores_merges_live_stock_near_reference(monkeypatch):
+    """Nationwide directory hits near the reference point carry the
+    same stock fields as nearby; far hits carry null stock fields."""
+    monkeypatch.setattr(
+        stock, "stores_by_keyword",
+        lambda keyword, **kw: [
+            {"store_id": "262400", "name": "鹽埕",
+             "address": "高雄市鹽埕區大仁路137號",
+             "latitude": 22.62598, "longitude": 120.283281,
+             "chain": "seven-eleven-tw"},
+            {"store_id": "111111", "name": "台北店",
+             "address": "台北市信義路1號",
+             "latitude": 25.033, "longitude": 121.565,
+             "chain": "seven-eleven-tw"},
+        ],
+    )
+    monkeypatch.setattr(
+        stock, "_nearby_stock_live",
+        lambda lat, lng, http, timeout, fill_info=True: [{
+            "chain": "seven-eleven-tw", "store_id": "262400", "name": "鹽埕",
+            "address": None, "latitude": None, "longitude": None,
+            "distance_m": 200.7, "updated_at": "2026-12-12T13:00:00+08:00",
+            "discount_rate": 0.65, "total_qty": 1,
+            "categories": [{"code": "101", "name": "飯糰", "qty": 1, "subcategories": []}],
+            "stock_source": "live",
+        }],
+    )
+
+    hits = stock.search_stores("鹽埕", 22.6247842, 120.2847437, session=object())
+    by_id = {h["store_id"]: h for h in hits}
+    near = by_id["262400"]
+    assert near["total_qty"] == 1
+    assert near["categories"] and near["stock_source"] == "live"
+    assert near["address"] == "高雄市鹽埕區大仁路137號"  # directory address kept
+
+    far = by_id["111111"]
+    assert far["total_qty"] is None
+    assert far["categories"] == []
+    assert far["stock_source"] is None
+
+
+def test_store_stock_nonexistent_store_returns_none(monkeypatch):
+    """GetStoreDetail fails generically for unknown store numbers;
+    _store_stock_live must map that to None (store_not_found), not
+    mask it as an upstream error."""
+    monkeypatch.setattr(
+        stock, "_post_live",
+        lambda *a, **kw: (_ for _ in ()).throw(stock.SevenElevenError("請稍後再試試看!")),
+    )
+    monkeypatch.setattr(stock, "_store_exists", lambda *a, **kw: False)
+    assert stock._store_stock_live("999999", 25.033, 121.565, http=object(), timeout=20) is None
+
+    # When existence is unknown, the original upstream error surfaces.
+    monkeypatch.setattr(stock, "_store_exists", lambda *a, **kw: None)
+    with pytest.raises(stock.SevenElevenError):
+        stock._store_stock_live("999999", 25.033, 121.565, http=object(), timeout=20)
+
+
+def test_distance_m_rounded_to_one_decimal():
+    store = stock._normalize_live_store(
+        {"StoreNo": "262400", "StoreName": "鹽埕", "Distance": 200.71865300834247,
+         "RemainingQty": 1},
+        22.6247842, 120.2847437, 0.65,
+    )
+    assert store["distance_m"] == 200.7

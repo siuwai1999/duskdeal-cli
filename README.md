@@ -137,7 +137,8 @@ duskdeal nearby --address "高雄市鹽埕區大勇路106號" [--limit N]
 duskdeal store seven-eleven-tw 280121 --lat 25.033 --lng 121.565
 duskdeal store family-mart-tw 019399 --address "高雄市鹽埕區大仁路59號"
 
-# Search stores by name/address keyword
+# Search stores by name/address keyword (nationwide directory match;
+# hits near the reference point also carry live stock fields)
 duskdeal search "松" [--chain all] [--lat .. --lng ..] [--address ..] [--limit N]
 
 # Credential setup / status
@@ -158,6 +159,13 @@ Output format (`nearby` example):
   "warnings": []
 }
 ```
+
+Failure semantics: if every selected chain fails upstream,
+`nearby`/`search` emit a single `upstream_error` JSON on stderr and
+exit 2 (no success JSON on stdout) — scripts can distinguish
+"upstream down" from "no stock". Partial failures exit 0 with
+per-chain warnings in the success payload. `--limit` must be >= 0;
+`--limit 0` returns empty without querying upstream.
 
 ## Architecture
 

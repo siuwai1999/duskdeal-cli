@@ -1,6 +1,41 @@
-"""Smoke tests for the CLI skeleton."""
+"""Smoke tests for the CLI skeleton (offline: fake adapter, no network)."""
 
+import json
+import types
+
+import pytest
+
+from adapters import registry
+from adapters.base import AdapterError
 from cli.main import build_parser, main
+
+
+class FakeChainError(AdapterError):
+    pass
+
+
+@pytest.fixture()
+def fake_adapter():
+    registry.reset_registry()
+    module = types.SimpleNamespace(
+        CHAIN="fake-tw",
+        DISPLAY_NAME="Fake",
+        FakeChainError=FakeChainError,
+        nearby_stock=lambda lat, lng, **kw: [{
+            "chain": "fake-tw", "store_id": "F001", "name": "Fake 鹽埕 Store",
+            "address": "高雄市鹽埕區", "distance_m": 10.0,
+            "total_qty": 1, "categories": [], "stock_source": "live",
+        }],
+        store_stock=lambda store_id, lat, lng, **kw: None,
+        search_stores=lambda keyword, lat, lng, **kw: [{
+            "chain": "fake-tw", "store_id": "F001", "name": "Fake 鹽埕 Store",
+            "address": "高雄市鹽埕區", "distance_m": 10.0,
+            "total_qty": 1, "categories": [], "stock_source": "live",
+        }],
+    )
+    registry.register_module(module)
+    yield
+    registry.reset_registry()
 
 
 def test_parser_has_subcommands():
@@ -10,12 +45,9 @@ def test_parser_has_subcommands():
     assert args.chain == "all"
 
 
-def test_search_command_works(capsys):
-    """Search command is now implemented - returns empty result for unknown keyword."""
-    assert main(["search", "鹽埕"]) == 0
-    # Should return valid JSON now instead of error
-    import json
-    stdout = capsys.readouterr().out
-    data = json.loads(stdout)
+def test_search_command_works(fake_adapter, capsys):
+    assert main(["search", "鹽埕", "--chain", "fake-tw"]) == 0
+    data = json.loads(capsys.readouterr().out)
     assert data["command"] == "search"
     assert isinstance(data["stores"], list)
+    assert data["stores"][0]["name"] == "Fake 鹽埕 Store"

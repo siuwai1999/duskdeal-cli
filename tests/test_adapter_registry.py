@@ -186,14 +186,81 @@ def test_nearby_all_limit_applies_after_distance_sort(capsys):
         registry.reset_registry()
 
 
-def test_fake_adapter_nearby_failure_becomes_warning(fake_adapter, capsys):
-    assert main(["nearby", "--chain", "fake-tw",
-                 "--lat", "0", "--lng", "0"]) == 0
+def test_nearby_all_chains_failed_exits_2(fake_adapter, monkeypatch, capsys):
+    """Single-chain upstream failure must be distinguishable from
+    'no stock': exit 2, error JSON on stderr, nothing on stdout."""
+    assert main([
+        "nearby", "--chain", "fake-tw", "--lat", "0", "--lng", "0",
+    ]) == 2
     captured = capsys.readouterr()
-    data = json.loads(captured.out)
-    assert data["stores"] == []
-    assert data["warnings"] == ["Fake error: fake upstream down"]
+    assert captured.out == ""
+    err = json.loads(captured.err)
+    assert err["error"]["code"] == "upstream_error"
+    assert "Fake" in err["error"]["message"]
+
+
+def test_search_all_chains_failed_exits_2(fake_adapter, capsys):
+    assert main([
+        "search", "fake", "--chain", "fake-tw", "--lat", "0", "--lng", "0",
+    ]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
     assert json.loads(captured.err)["error"]["code"] == "upstream_error"
+
+
+def test_nearby_limit_zero_skips_upstream(fake_adapter, monkeypatch, capsys):
+    def boom(*a, **kw):
+        raise AssertionError("upstream must not be called for --limit 0")
+
+    monkeypatch.setattr(
+        fake_adapter.stock, "nearby_stock", boom
+    )
+    assert main([
+        "nearby", "--chain", "fake-tw", "--lat", "25.033", "--lng", "121.565",
+        "--limit", "0",
+    ]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["stores"] == []
+
+
+def test_negative_limit_rejected_by_argparse(fake_adapter):
+    with pytest.raises(SystemExit) as excinfo:
+        main([
+            "nearby", "--chain", "fake-tw", "--lat", "25.033", "--lng", "121.565",
+            "--limit", "-1",
+        ])
+    assert excinfo.value.code == 2
+    with pytest.raises(SystemExit) as excinfo:
+        main(["search", "fake", "--chain", "fake-tw", "--limit", "-1"])
+    assert excinfo.value.code == 2
+
+
+def test_nearby_partial_failure_stays_success_with_warning(capsys):
+    """One chain down + one up: exit 0, success JSON carries the
+    failure as a warning and nothing is written to stderr."""
+    registry.reset_registry()
+    registry._REGISTRY = {}  # isolate from auto-discovered real adapters
+    try:
+        failing = make_fake_stock_module()
+        ok = types.SimpleNamespace(
+            CHAIN="ok-tw", DISPLAY_NAME="Ok",
+            nearby_stock=lambda lat, lng, **kw: [{
+                "chain": "ok-tw", "store_id": "OK1", "name": "OK Store",
+                "distance_m": 1.0, "total_qty": 0, "categories": [],
+            }],
+            store_stock=lambda *a, **kw: None,
+        )
+        registry.register_module(failing)
+        registry.register_module(ok)
+        assert main(["nearby", "--chain", "all",
+                     "--lat", "0", "--lng", "0"]) == 0
+        captured = capsys.readouterr()
+        data = json.loads(captured.out)
+        assert [s["store_id"] for s in data["stores"]] == ["OK1"]
+        assert data["warnings"] == ["Fake error: fake upstream down"]
+        assert captured.err == ""
+    finally:
+        registry.reset_registry()
 
 
 def test_catalog_delegates_to_adapter_catalog(fake_adapter):
