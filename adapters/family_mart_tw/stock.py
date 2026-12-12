@@ -147,6 +147,17 @@ def store_stock(
             if normalize_name(store.get("name") or "") == normalize_name(
                 catalog_hit.get("name") or ""
             ):
+                # The lookup above was centered on the store itself, so
+                # its distance_m is ~0; recompute it relative to the
+                # caller's reference point like every other path.
+                recomputed = _distance_m(
+                    latitude,
+                    longitude,
+                    store.get("latitude"),
+                    store.get("longitude"),
+                )
+                if recomputed is not None:
+                    store["distance_m"] = recomputed
                 return store
     return None
 

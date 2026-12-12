@@ -136,6 +136,11 @@ def test_store_stock_accepts_catalog_pkeynew(monkeypatch):
     assert store is not None
     assert store["store_id"] == "007122"
     assert store["name"] == "全家高雄大仁店"
+    # distance_m must be relative to the caller's reference point,
+    # not the ~0m from the catalog-coordinate lookup used to resolve.
+    assert store["distance_m"] == family_stock._distance_m(
+        22.62477, 120.28468, store["latitude"], store["longitude"]
+    )
 
 
 def test_search_stores_merges_live_stock(monkeypatch):
