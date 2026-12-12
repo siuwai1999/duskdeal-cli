@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any
 from xml.etree import ElementTree
@@ -122,16 +123,27 @@ def _load_price_index(session: Any = None) -> dict[str, dict | None]:
         return _price_index_cache[1]
 
     http = session or requests
-    index: dict[str, dict | None] = {}
-    successes = 0
-    for idx, folder in enumerate(CATEGORIES):
+
+    def fetch_category(idx_folder):
+        idx, folder = idx_folder
         try:
             response = http.get(
                 FRESHFOODS_URL, params={"": idx}, headers=_HEADERS, timeout=20
             )
             response.raise_for_status()
-            root = ElementTree.fromstring(response.content)
+            return folder, ElementTree.fromstring(response.content)
         except Exception:
+            return folder, None
+
+    # Categories are independent feeds; fetch concurrently, then
+    # merge in category order so conflict detection is deterministic.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        fetched = list(pool.map(fetch_category, enumerate(CATEGORIES)))
+
+    index: dict[str, dict | None] = {}
+    successes = 0
+    for folder, root in fetched:
+        if root is None:
             continue
         successes += 1
         for item in root.findall(".//Item"):

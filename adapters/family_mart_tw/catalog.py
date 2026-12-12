@@ -13,7 +13,7 @@ is no static/pre-generated catalog involved:
   conflicting prices are omitted rather than guessed.
 - Stores: ``POST https://family.map.com.tw/famiport/api/dropdownlist/Select_StoreName``
   with ``{"store": ""}`` returns the full store list (name/address/
-  phone/coordinates) online.  Its ``pkeynew`` id is *not* always the
+  coordinates) online.  Its ``pkeynew`` id is *not* always the
   ``oldPKey`` used by the stock API, so catalog store ids are only
   guaranteed stable within this catalog.
 
@@ -70,7 +70,6 @@ def _normalize_store(raw: dict) -> dict:
         "address": raw.get("addr") or raw.get("address"),
         "latitude": _float(raw.get("py_wgs84") or raw.get("latitude")),
         "longitude": _float(raw.get("px_wgs84") or raw.get("longitude")),
-        "phone": raw.get("Tel") or raw.get("phone"),
         "chain": "family-mart-tw",
     }
 

@@ -72,6 +72,15 @@ def run(args: argparse.Namespace) -> int:
         stores.extend(chain_stores)
         warnings.extend(chain_warnings)
 
+    # Merge chains by distance before limiting, so `--chain all
+    # --limit N` returns the N nearest stores overall instead of
+    # truncating whichever chain happens to be concatenated first.
+    stores.sort(
+        key=lambda s: s["distance_m"]
+        if isinstance(s.get("distance_m"), (int, float))
+        else float("inf")
+    )
+
     if args.limit is not None:
         stores = stores[: args.limit]
 

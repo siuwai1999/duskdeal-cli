@@ -263,11 +263,11 @@ needs its own credential import can add its own hook later.)
 - i珍食 discount windows (Asia/Taipei): 65折
   10:00–17:00 / 20:00–03:00, 8折 19:00–19:59; outside these windows
   `discount_rate` / `discounted_price` are `null`.
-- Stock payloads carry no address/phone/coordinates/timestamp.
+- Stock payloads carry no address/coordinates/timestamp.
   Address + coordinates are enriched online via
-  `GetStoreByAddress` (by store number), phone via the official
-  `emap.pcsc.com.tw` e-map by town, and `updated_at` is the
-  Asia/Taipei retrieval time of the live snapshot.
+  `GetStoreByAddress` (by store number), and `updated_at` is the
+  Asia/Taipei retrieval time of the live snapshot. (No `phone`
+  field is emitted for either chain — it is not used.)
 - Without any live source, queries fail (`upstream_error`); there is
   no static fallback. Store name/address search uses
   `Master/FrontendStore/GetStoreByAddress` (keyword query param).

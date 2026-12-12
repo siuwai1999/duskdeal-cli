@@ -159,7 +159,6 @@ def _normalize_store(store: dict) -> dict:
         "store_id": store.get("oldPKey"),
         "name": store.get("name"),
         "address": store.get("address"),
-        "phone": store.get("tel"),
         "latitude": store.get("latitude"),
         "longitude": store.get("longitude"),
         "distance_m": store.get("distance"),

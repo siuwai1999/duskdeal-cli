@@ -17,7 +17,7 @@ official freshfoods feed directly (see
 from __future__ import annotations
 
 import math
-import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -31,9 +31,6 @@ UPSTREAM_BASE_URL = "https://lovefood.openpoint.com.tw/LoveFood/api"
 NEARBY_STORE_LIST_PATH = "Search/FrontendStoreItemStock/GetNearbyStoreList"
 STORE_DETAIL_PATH = "Search/FrontendStoreItemStock/GetStoreDetail"
 STORE_BY_ADDRESS_PATH = "Master/FrontendStore/GetStoreByAddress"
-# Official 7-ELEVEN store locator (e-map); used only for phone
-# numbers, which neither stock nor store-search payloads carry.
-EMAP_URL = "https://emap.pcsc.com.tw/EMapSDK.aspx"
 TAIPEI = ZoneInfo("Asia/Taipei")
 
 DEFAULT_TIMEOUT = 20
@@ -56,12 +53,6 @@ _HEADERS = {
     "Accept": "application/json",
     "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
     "Content-Type": "application/json",
-}
-
-_EMAP_HEADERS = {
-    "User-Agent": "Mozilla/5.0",
-    "Referer": "https://emap.pcsc.com.tw/emap.aspx",
-    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
 }
 
 
@@ -158,7 +149,6 @@ def stores_by_keyword(
             "address": item.get("Address"),
             "latitude": _as_number(item.get("Latitude")),
             "longitude": _as_number(item.get("Longitude")),
-            "phone": None,
             "chain": CHAIN,
         }
         for item in element
@@ -169,23 +159,6 @@ def stores_by_keyword(
 # ---------------------------------------------------------------------------
 # Adapter hooks (see adapters.base.Adapter)
 # ---------------------------------------------------------------------------
-
-
-def search_stores(keyword: str, latitude: float, longitude: float) -> list[dict]:
-    """Keyword search via the official store-by-address API (online).
-
-    Unlike the default adapter search (which filters live nearby
-    stock, whose payloads carry no addresses), this searches stores
-    by name/address keyword nationwide and annotates each hit with
-    its distance from the reference point.  Hits carry no stock
-    quantities — use ``store_stock`` for those.
-    """
-    stores = stores_by_keyword(keyword)
-    for store in stores:
-        store["distance_m"] = _distance_m(
-            latitude, longitude, store.get("latitude"), store.get("longitude")
-        )
-    return stores
 
 
 def store_with_warnings(
@@ -285,90 +258,54 @@ def _post_live(path: str, body: dict, http, timeout: float, params: dict | None 
 
 
 def _fill_store_info(stores: list[dict], latitude, longitude, http, timeout) -> None:
-    """Fill address/coords/phone from official online sources, fail-soft.
+    """Fill address/coords from the official online store search, fail-soft.
 
     Stock payloads carry only StoreNo/StoreName/Distance/RemainingQty/
     IsOperateTime/CategoryStockItems.  Address + coordinates come from
-    ``GetStoreByAddress`` queried by store number; phone numbers come
-    from the official 7-ELEVEN e-map (``emap.pcsc.com.tw``) by
-    city/town extracted from that address (cached per town).  Any
-    failure leaves the ``None`` values untouched.
+    ``GetStoreByAddress`` queried by store number (one call per store
+    missing them, run concurrently).  Any failure leaves the ``None``
+    values untouched.
     """
-    phone_cache: dict[tuple[str, str], dict[str, str]] = {}
-    for store in stores:
-        if (
-            store.get("address") is None
-            or store.get("latitude") is None
-            or store.get("longitude") is None
-        ):
+    missing = [
+        store
+        for store in stores
+        if store.get("address") is None
+        or store.get("latitude") is None
+        or store.get("longitude") is None
+    ]
+    if missing:
+        # Warm the token cache in the main thread first so concurrent
+        # lookups never race a token exchange/refresh.
+        try:
+            auth.get_access_token(http, timeout=timeout)
+        except Exception:
+            pass
+
+        def fetch(store):
             try:
                 found = stores_by_keyword(
                     store["store_id"], timeout=timeout, session=http
                 )
             except Exception:
-                found = []
+                return store, None
             match = next(
                 (s for s in found if s.get("store_id") == store["store_id"]), None
             )
-            if match is not None:
-                for field in ("address", "latitude", "longitude", "phone"):
+            return store, match
+
+        with ThreadPoolExecutor(max_workers=min(8, len(missing))) as pool:
+            for store, match in pool.map(fetch, missing):
+                if match is None:
+                    continue
+                for field in ("address", "latitude", "longitude"):
                     if store.get(field) is None and match.get(field) is not None:
                         store[field] = match[field]
+
+    for store in stores:
         if store.get("distance_m") is None and store.get("latitude") is not None:
             store["distance_m"] = _distance_m(
                 latitude, longitude, store.get("latitude"), store.get("longitude")
             )
-        if not store.get("phone") and store.get("address"):
-            phone = _phone_by_store_id(
-                store["address"], store["store_id"], http, timeout, phone_cache
-            )
-            if phone:
-                store["phone"] = phone
-
-
-def _city_town_from_address(address: str) -> tuple[str, str] | None:
-    """(city, town) from a leading ``XX市YY區``-style address, or None."""
-    match = re.match(r"^\s*(.+?(?:市|縣))(.+?(?:區|鄉|鎮|市))", address or "")
-    if not match:
-        return None
-    return match.group(1), match.group(2)
-
-
-def _parse_emap_tel_by_id(text: str) -> dict[str, str]:
-    """POIID -> Telno from an e-map SearchStore XML-ish response."""
-    result: dict[str, str] = {}
-    for block in (text or "").split("<GeoPosition>")[1:]:
-        def tag(name: str) -> str:
-            found = re.search(rf"<{name}>(.*?)</{name}>", block, re.S)
-            return found.group(1).strip() if found else ""
-
-        serial, tel = tag("POIID"), tag("Telno")
-        if serial and tel:
-            result[serial] = tel
-    return result
-
-
-def _emap_tel_by_id_for_town(city: str, town: str, http, timeout) -> dict[str, str]:
-    try:
-        response = http.post(
-            EMAP_URL,
-            data=f"commandid=SearchStore&city={city}&town={town}",
-            headers=_EMAP_HEADERS,
-            timeout=timeout,
-        )
-        response.raise_for_status()
-        return _parse_emap_tel_by_id(response.text)
-    except Exception:
-        return {}
-
-
-def _phone_by_store_id(address, store_id, http, timeout, cache) -> str | None:
-    parsed = _city_town_from_address(address)
-    if parsed is None:
-        return None
-    if parsed not in cache:
-        cache[parsed] = _emap_tel_by_id_for_town(parsed[0], parsed[1], http, timeout)
-    return cache[parsed].get(str(store_id))
 
 
 def _enrich_store_prices(stores: list[dict], http) -> None:
@@ -453,7 +390,7 @@ def _normalize_live_store(item: dict, latitude, longitude, discount_rate) -> dic
     The store-level ``RemainingQty`` is authoritative for ``total_qty``
     (category/item counts are not summed into it), matching how
     Friendly-Cat's frontend reads these responses.  The stock
-    payloads carry no address/phone/coords/timestamp at all; those
+    payloads carry no address/coords/timestamp at all; those
     are filled in afterwards by ``_fill_store_info`` (official
     online sources) and ``updated_at`` is the retrieval time.
     """
@@ -476,7 +413,6 @@ def _normalize_live_store(item: dict, latitude, longitude, discount_rate) -> dic
         "store_id": store_id,
         "name": item.get("StoreName") or item.get("StoreShortName"),
         "address": item.get("Address") or item.get("address"),
-        "phone": item.get("Phone") or item.get("Tel") or item.get("phone"),
         "latitude": store_latitude,
         "longitude": store_longitude,
         "distance_m": distance_m,

@@ -41,7 +41,7 @@ FAKE_STORE = {
 FAKE_CATALOG_STORE = {
     "store_id": "F001", "name": "Fake Taipei Store",
     "address": "台北市信義區", "latitude": 25.033, "longitude": 121.565,
-    "phone": None, "chain": "fake-tw",
+    "chain": "fake-tw",
 }
 
 
@@ -157,6 +157,35 @@ def test_fake_adapter_search_uses_default_nearby_filter(fake_adapter, capsys):
     assert data["stores"] == []
 
 
+def test_nearby_all_limit_applies_after_distance_sort(capsys):
+    """--chain all --limit N must return the N nearest overall, not
+    the first chain's stores in concatenation order."""
+    registry.reset_registry()
+
+    def make_module(chain, distances):
+        return types.SimpleNamespace(
+            CHAIN=chain, DISPLAY_NAME=chain,
+            nearby_stock=lambda lat, lng, **kw: [
+                {"chain": chain, "store_id": f"{chain}-{d}", "name": chain,
+                 "distance_m": float(d), "total_qty": 0, "categories": []}
+                for d in distances
+            ],
+            store_stock=lambda *a, **kw: None,
+        )
+
+    registry.register_module(make_module("aaa-tw", [50, 10]))
+    registry.register_module(make_module("bbb-tw", [5, 100]))
+    try:
+        assert main([
+            "nearby", "--chain", "all", "--lat", "25.033", "--lng", "121.565",
+            "--limit", "2",
+        ]) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert [s["store_id"] for s in data["stores"]] == ["bbb-tw-5", "aaa-tw-10"]
+    finally:
+        registry.reset_registry()
+
+
 def test_fake_adapter_nearby_failure_becomes_warning(fake_adapter, capsys):
     assert main(["nearby", "--chain", "fake-tw",
                  "--lat", "0", "--lng", "0"]) == 0
@@ -216,22 +245,6 @@ def test_seven_eleven_store_with_warnings_defaults_coordinates(monkeypatch):
     assert any("default Taipei coordinates" in w for w in warnings)
 
 
-def test_seven_eleven_search_hook_annotates_distance(monkeypatch):
-    from adapters.seven_eleven_tw import stock as seven_stock
-
-    monkeypatch.setattr(
-        seven_stock, "stores_by_keyword",
-        lambda keyword, **kw: [{
-            "store_id": "262400", "name": "鹽埕", "address": "高雄市鹽埕區大仁路137號",
-            "latitude": 22.62598, "longitude": 120.283281, "phone": None,
-            "chain": "seven-eleven-tw",
-        }],
-    )
-    hits = seven_stock.search_stores("鹽埕", 22.6247842, 120.2847437)
-    assert hits[0]["store_id"] == "262400"
-    assert hits[0]["distance_m"] is not None and hits[0]["distance_m"] < 1000
-
-
 def test_seven_eleven_stores_by_keyword_uses_official_api(monkeypatch):
     from adapters.seven_eleven_tw import stock as seven_stock
 
@@ -251,6 +264,6 @@ def test_seven_eleven_stores_by_keyword_uses_official_api(monkeypatch):
     assert captured["params"] == {"keyword": "鹽埕"}
     assert stores == [{
         "store_id": "262400", "name": "鹽埕", "address": "高雄市鹽埕區大仁路137號",
-        "latitude": 22.62598, "longitude": 120.283281, "phone": None,
+        "latitude": 22.62598, "longitude": 120.283281,
         "chain": "seven-eleven-tw",
     }]
