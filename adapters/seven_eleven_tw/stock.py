@@ -302,6 +302,7 @@ def search_stores(
         if hit.get("distance_m") is not None and hit["distance_m"] <= _SEARCH_MERGE_RADIUS_M
     ]
     warnings: list[str] = []
+    merge_succeeded = False
     if near:
         summary_thread.join()
         if "error" in summary_box:
@@ -313,6 +314,7 @@ def search_stores(
             )
             nearby = []
         else:
+            merge_succeeded = True
             nearby = summary_box.get("result") or []
         stock_by_id = {store["store_id"]: store for store in nearby}
 
@@ -335,7 +337,61 @@ def search_stores(
             hit["discount_rate"] = rate
             hit["stock_source"] = None
             hit["updated_at"] = None
-    # Prices only for hits that survived slicing and actually merged.
+    # Near hits absent from the nearby list (its upstream list may
+    # truncate, so absence is ambiguous) are resolved per store via
+    # GetStoreDetail; only when the summary merge itself succeeded.
+    if merge_succeeded:
+        targets = [
+            hit for hit in near if hit.get("store_id") not in stock_by_id
+        ]
+        if targets:
+            detail_timeout = (
+                min(timeout, _ENRICH_TIMEOUT) if timeout else _ENRICH_TIMEOUT
+            )
+            try:
+                auth.get_access_token(http, timeout=detail_timeout)
+            except Exception:
+                pass
+
+            def fetch_detail(hit):
+                try:
+                    lat = latitude
+                    if lat is None:
+                        lat = hit.get("latitude")
+                    if lat is None:
+                        lat = DEFAULT_COORDINATES[0]
+                    lng = longitude
+                    if lng is None:
+                        lng = hit.get("longitude")
+                    if lng is None:
+                        lng = DEFAULT_COORDINATES[1]
+                    detail = _detail_store(
+                        hit.get("store_id"), lat, lng, http, detail_timeout
+                    )
+                except Exception as exc:
+                    return hit, None, exc
+                return hit, detail, None
+
+            with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+                for hit, detail, exc in pool.map(fetch_detail, targets):
+                    if detail is None:
+                        warnings.append(
+                            f"{DISPLAY_NAME}: stock lookup failed for near "
+                            f"search hit {hit.get('store_id')}: "
+                            f"{exc or 'store detail did not match requested store'}"
+                        )
+                        continue
+                    for field in (
+                        "total_qty", "categories", "discount_rate",
+                        "stock_source", "updated_at",
+                    ):
+                        hit[field] = detail.get(field)
+                    if hit.get("total_qty") == 0:
+                        hit["categories"] = []
+                    merged.append(hit)
+    # Product-name detail backfill + prices only for hits that
+    # survived slicing and actually merged (far hits untouched).
+    _fill_store_products(merged, latitude, longitude, http, timeout)
     _enrich_store_prices(merged, http)
     return SearchResults(hits, warnings=warnings)
 
@@ -506,6 +562,104 @@ def _fill_store_info(stores: list[dict], latitude, longitude, http, timeout) -> 
             )
 
 
+def _needs_product_detail(store: dict) -> bool:
+    """True when a summary category has stock but no product names."""
+    for category in store.get("categories") or []:
+        if not isinstance(category, dict):
+            continue
+        for subcategory in category.get("subcategories") or []:
+            if not isinstance(subcategory, dict):
+                continue
+            if (subcategory.get("qty") or 0) > 0 and not subcategory.get("products"):
+                return True
+    return False
+
+
+def _detail_store(store_id, latitude, longitude, http, timeout) -> dict | None:
+    """Normalized store from GetStoreDetail, or None unless StoreNo matches."""
+    payload = _post_live(
+        STORE_DETAIL_PATH,
+        {
+            "StoreNo": store_id,
+            "CurrentLocation": {"Latitude": latitude, "Longitude": longitude},
+        },
+        http,
+        timeout,
+    )
+    element = payload.get("element") or {}
+    item = element.get("StoreStockItem") if isinstance(element, dict) else None
+    if not isinstance(item, dict):
+        return None
+    if str(item.get("StoreNo") or "") != str(store_id):
+        return None
+    return _normalize_live_store(
+        item, latitude, longitude, seven_catalog.current_discount_rate()
+    )
+
+
+def _detail_categories(store_id, latitude, longitude, http, timeout):
+    """Normalized categories from GetStoreDetail, or None on any mismatch."""
+    store = _detail_store(store_id, latitude, longitude, http, timeout)
+    return store["categories"] if store else None
+
+
+def _fill_store_products(stores, latitude, longitude, http, timeout) -> None:
+    """Backfill product names from GetStoreDetail, fail-soft per store.
+
+    ``GetNearbyStoreList`` summaries carry no ItemList, so stores with
+    stocked-but-nameless categories pay one detail call each (run
+    concurrently, max 8 workers). Only ``categories`` is replaced, and
+    only when the detail response actually contains a product — the
+    summary ``total_qty``/distance/name/address stay authoritative.
+    """
+    targets = [
+        store
+        for store in stores
+        if store.get("store_id") and _needs_product_detail(store)
+    ]
+    if not targets:
+        return
+    detail_timeout = min(timeout, _ENRICH_TIMEOUT) if timeout else _ENRICH_TIMEOUT
+    # Warm the token cache in the main thread first so concurrent
+    # detail lookups never race a token exchange/refresh.
+    try:
+        auth.get_access_token(http, timeout=detail_timeout)
+    except Exception:
+        pass
+
+    def fetch(store):
+        try:
+            lat = latitude
+            if lat is None:
+                lat = store.get("latitude")
+            if lat is None:
+                lat = DEFAULT_COORDINATES[0]
+            lng = longitude
+            if lng is None:
+                lng = store.get("longitude")
+            if lng is None:
+                lng = DEFAULT_COORDINATES[1]
+            categories = _detail_categories(
+                store["store_id"], lat, lng, http, detail_timeout
+            )
+        except Exception:
+            return store, None
+        return store, categories
+
+    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+        for store, categories in pool.map(fetch, targets):
+            if not categories:
+                continue
+            has_product = any(
+                product
+                for category in categories
+                for subcategory in category.get("subcategories") or []
+                for product in subcategory.get("products") or []
+            )
+            if has_product:
+                store["categories"] = categories
+
+
 def _enrich_store_prices(stores: list[dict], http) -> None:
     """Best-effort direct price lookup; never fails the stock query."""
     products = [
@@ -542,6 +696,7 @@ def enrich_stores(
         return
     http = http_client(session)
     _fill_store_info(stores, latitude, longitude, http, timeout)
+    _fill_store_products(stores, latitude, longitude, http, timeout)
     _enrich_store_prices(stores, http)
 
 
@@ -609,6 +764,7 @@ def _nearby_stock_live(
             key=lambda s: s["distance_m"] if s["distance_m"] is not None else float("inf")
         )
     if enrich:
+        _fill_store_products(stores, latitude, longitude, http, timeout)
         if prime is not None:
             prime.join()
         _enrich_store_prices(stores, http)
@@ -733,22 +889,34 @@ def _normalize_live_categories(raw_categories) -> list[dict]:
             qty = _as_number(raw_product.get("RemainingQty"))
             if qty is None or qty <= 0:
                 continue
-            raw_code = raw_product.get("ItemCode") or raw_product.get("code")
+            raw_code = (
+                raw_product.get("ItemNo")
+                or raw_product.get("ItemCode")
+                or raw_product.get("code")
+            )
+            raw_price = _as_number(raw_product.get("Price"))
+            price = None
+            if raw_price is not None and raw_price > 0:
+                price = int(raw_price) if float(raw_price).is_integer() else raw_price
             products.append(
                 {
                     "code": str(raw_code) if raw_code else None,
                     "name": raw_product.get("ItemName") or "",
                     "qty": int(qty),
-                    # Filled by catalog.enrich_products after normalization.
-                    "price": None,
+                    # Upstream Price/ItemImageUrl are primary; catalog.
+                    # enrich_products fills only missing price/picture
+                    # from the freshfoods feed and derives
+                    # discounted_price from the final price.
+                    "price": price,
                     "discounted_price": None,
-                    "picture_url": None,
+                    "picture_url": raw_product.get("ItemImageUrl") or None,
                 }
             )
         # GetNearbyStoreList categories carry no ItemList (summary only:
         # NodeID/Name/RemainingQty); keep them with empty products rather
         # than dropping the category entirely. GetStoreDetail populates
-        # ItemList with the actual products.
+        # ItemList with the actual products; nearby enrichment now
+        # backfills it via _fill_store_products (fail-soft).
         category_qty = _as_number(raw_category.get("RemainingQty"))
         if category_qty is None:
             category_qty = sum(p["qty"] for p in products)

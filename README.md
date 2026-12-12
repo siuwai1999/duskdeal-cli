@@ -28,7 +28,7 @@ uv tool install "duskdeal-cli[seven-eleven] @ git+https://github.com/siuwai1999/
 duskdeal --version
 duskdeal doctor            # offline self-check; add --live to probe upstreams
 
-duskdeal nearby --address "臺北市信義區信義路五段7號" --limit 5 --compact
+duskdeal nearby --address "臺北市信義區信義路五段7號" --limit 5
 duskdeal nearby --lat 25.033 --lng 121.565 --chain seven-eleven-tw
 duskdeal store seven-eleven-tw 280121 --lat 25.033 --lng 121.565
 duskdeal search "信義"
@@ -45,9 +45,15 @@ duskdeal search "信義"
 | `setup import/login/show` | 7-ELEVEN credential import & status — see [adapter docs](adapters/seven_eleven_tw/README.md#your-own-credentials-optional) |
 
 Common flags: `--chain seven-eleven-tw|family-mart-tw|all` and `--limit N`
-on `nearby`/`search` (`--chain` defaults to `all`; `store` takes the chain
-and store id positionally), `--compact` (strip `picture_url` + coordinates),
-`--no-pictures`, `--no-cache` (always query live).
+on `nearby`/`search` (`--chain` defaults to `all`; `--limit` defaults to
+5 for `nearby` and 10 for `search`, with `--no-limit` for all stores;
+`store` takes the chain and store id positionally). Output is compact
+by default (strips `picture_url` + coordinates): `--pictures` keeps
+only pictures (coordinates still stripped), `--coordinates` keeps
+only coordinates (pictures still stripped), `--coordinates
+--pictures` restores full output, and `--no-pictures` always strips
+pictures. `--no-cache`
+always queries live.
 
 Output example:
 

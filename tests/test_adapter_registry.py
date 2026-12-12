@@ -126,7 +126,7 @@ def test_registry_discovers_existing_chains():
 def test_fake_adapter_appears_in_cli_choices(fake_adapter, capsys):
     # nearby --chain fake-tw parses without any cli/ change.
     assert main(["nearby", "--chain", "fake-tw", "--lat", "25.033",
-                 "--lng", "121.565"]) == 0
+                 "--lng", "121.565", "--coordinates", "--pictures"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["stores"] == [FAKE_STORE]
     assert data["warnings"] == []
@@ -134,7 +134,7 @@ def test_fake_adapter_appears_in_cli_choices(fake_adapter, capsys):
 
 def test_fake_adapter_store_command(fake_adapter, capsys):
     assert main(["store", "fake-tw", "F001",
-                 "--lat", "25.033", "--lng", "121.565"]) == 0
+                 "--lat", "25.033", "--lng", "121.565", "--coordinates", "--pictures"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["store"] == FAKE_STORE
 
@@ -147,7 +147,7 @@ def test_fake_adapter_store_command(fake_adapter, capsys):
 
 def test_fake_adapter_search_uses_default_nearby_filter(fake_adapter, capsys):
     assert main(["search", "fake", "--chain", "fake-tw",
-                 "--lat", "25.033", "--lng", "121.565"]) == 0
+                 "--lat", "25.033", "--lng", "121.565", "--coordinates", "--pictures"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["stores"] == [FAKE_STORE]
 

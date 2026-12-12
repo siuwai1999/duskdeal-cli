@@ -111,6 +111,29 @@ def test_compact_removes_picture_url_and_coordinates_nested():
     assert result["stores"][0]["name"] == "Fake Store"
 
 
+def test_compact_with_pictures_keeps_picture_url_but_strips_coordinates():
+    result = slim_payload(_payload(), compact=True, pictures=True)
+    assert "picture_url" in _all_keys(result)
+    assert "latitude" not in _all_keys(result)
+    assert "longitude" not in _all_keys(result)
+    assert result["stores"][0]["picture_url"] == "https://example.com/store.jpg"
+
+
+def test_compact_with_coordinates_keeps_coordinates_but_strips_pictures():
+    result = slim_payload(_payload(), compact=True, coordinates=True)
+    keys = _all_keys(result)
+    assert "latitude" in keys
+    assert "longitude" in keys
+    assert "picture_url" not in keys
+    assert result["stores"][0]["latitude"] == 25.0
+
+
+def test_compact_with_coordinates_and_pictures_returns_payload_unchanged():
+    payload = _payload()
+    result = slim_payload(payload, compact=True, coordinates=True, pictures=True)
+    assert result == payload
+
+
 def test_input_not_mutated_when_transforming():
     payload = _payload()
     snapshot = copy.deepcopy(payload)
@@ -127,10 +150,12 @@ def test_input_not_mutated_when_transforming():
         ["store", "fake-tw", "F001"],
     ],
 )
-def test_parser_slim_defaults_false(fake_adapter, argv):
+def test_parser_slim_defaults_compact_on(fake_adapter, argv):
     args = build_parser().parse_args(argv)
-    assert args.compact is False
+    assert args.compact is True
     assert args.no_pictures is False
+    assert args.pictures is False
+    assert args.coordinates is False
 
 
 @pytest.mark.parametrize(
@@ -145,6 +170,40 @@ def test_parser_slim_flags_true(fake_adapter, argv):
     args = build_parser().parse_args(argv)
     assert args.compact is True
     assert args.no_pictures is True
+    assert args.pictures is False
+    assert args.coordinates is False
+
+
+@pytest.mark.parametrize(
+    "argv,extra",
+    [
+        (["nearby", "--lat", "25.0", "--lng", "121.5"], ["--coordinates"]),
+        (["search", "鹽埕"], ["--coordinates"]),
+        (["store", "fake-tw", "F001"], ["--coordinates"]),
+        (["nearby", "--lat", "25.0", "--lng", "121.5"], ["--pictures"]),
+        (["search", "鹽埕"], ["--pictures"]),
+        (["store", "fake-tw", "F001"], ["--pictures"]),
+    ],
+)
+def test_parser_slim_coordinates_and_pictures_flags(fake_adapter, argv, extra):
+    args = build_parser().parse_args(argv + extra)
+    if extra == ["--coordinates"]:
+        assert args.coordinates is True
+    else:
+        assert args.pictures is True
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["nearby", "--lat", "25.0", "--lng", "121.5"],
+        ["search", "鹽埕"],
+        ["store", "fake-tw", "F001"],
+    ],
+)
+def test_parser_no_compact_flag_removed(fake_adapter, argv):
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(argv + ["--no-compact"])
 
 
 def test_nearby_compact_integration(fake_adapter, capsys):
@@ -158,3 +217,105 @@ def test_nearby_compact_integration(fake_adapter, capsys):
     assert "latitude" not in keys
     assert "longitude" not in keys
     assert data["stores"][0]["name"] == "Fake Store"
+
+
+def test_nearby_default_compact_strips_pictures_and_coordinates(fake_adapter, capsys):
+    assert main([
+        "nearby", "--lat", "22.62", "--lng", "120.28",
+        "--chain", "fake-tw",
+    ]) == 0
+    data = json.loads(capsys.readouterr().out)
+    keys = _all_keys(data)
+    assert "picture_url" not in keys
+    assert "latitude" not in keys
+    assert "longitude" not in keys
+    assert data["stores"][0]["name"] == "Fake Store"
+
+
+def test_nearby_pictures_keeps_pictures_but_strips_coordinates(fake_adapter, capsys):
+    assert main([
+        "nearby", "--lat", "22.62", "--lng", "120.28",
+        "--chain", "fake-tw", "--pictures",
+    ]) == 0
+    data = json.loads(capsys.readouterr().out)
+    keys = _all_keys(data)
+    assert "picture_url" in keys
+    assert "latitude" not in keys
+    assert "longitude" not in keys
+
+
+def test_nearby_coordinates_keeps_coordinates_but_strips_pictures(fake_adapter, capsys):
+    assert main([
+        "nearby", "--lat", "22.62", "--lng", "120.28",
+        "--chain", "fake-tw", "--coordinates",
+    ]) == 0
+    data = json.loads(capsys.readouterr().out)
+    keys = _all_keys(data)
+    assert "picture_url" not in keys
+    assert "latitude" in keys
+    assert "longitude" in keys
+
+
+def test_nearby_coordinates_and_pictures_keeps_both(fake_adapter, capsys):
+    assert main([
+        "nearby", "--lat", "22.62", "--lng", "120.28",
+        "--chain", "fake-tw", "--coordinates", "--pictures",
+    ]) == 0
+    data = json.loads(capsys.readouterr().out)
+    keys = _all_keys(data)
+    assert "picture_url" in keys
+    assert "latitude" in keys
+    assert "longitude" in keys
+
+
+def test_parser_limit_defaults(fake_adapter):
+    nearby_args = build_parser().parse_args(
+        ["nearby", "--lat", "25.0", "--lng", "121.5"]
+    )
+    assert nearby_args.limit == 5
+    assert nearby_args.no_limit is False
+
+    nearby_no_limit = build_parser().parse_args(
+        ["nearby", "--lat", "25.0", "--lng", "121.5", "--no-limit"]
+    )
+    assert nearby_no_limit.no_limit is True
+
+    search_args = build_parser().parse_args(["search", "鹽埕"])
+    assert search_args.limit == 10
+    assert search_args.no_limit is False
+
+    search_no_limit = build_parser().parse_args(["search", "鹽埕", "--no-limit"])
+    assert search_no_limit.no_limit is True
+
+
+def test_nearby_passes_default_limit_and_no_limit_to_adapter(fake_adapter, capsys):
+    calls = []
+
+    def nearby_stock(lat, lng, **kw):
+        calls.append(kw)
+        return [{
+            "chain": "fake-tw", "store_id": "F001", "name": "Fake Store",
+            "distance_m": 10.0, "total_qty": 1, "categories": [],
+        }]
+
+    module = types.SimpleNamespace(
+        CHAIN="fake-tw",
+        DISPLAY_NAME="Fake",
+        FakeChainError=FakeChainError,
+        nearby_stock=nearby_stock,
+        store_stock=lambda store_id, lat, lng, **kw: None,
+        search_stores=lambda keyword, lat, lng, **kw: [],
+    )
+    registry.register_module(module)
+
+    assert main([
+        "nearby", "--lat", "22.62", "--lng", "120.28", "--chain", "fake-tw",
+    ]) == 0
+    capsys.readouterr()
+    assert main([
+        "nearby", "--lat", "22.62", "--lng", "120.28", "--chain", "fake-tw",
+        "--no-limit",
+    ]) == 0
+    capsys.readouterr()
+
+    assert [call.get("limit") for call in calls] == [5, None]

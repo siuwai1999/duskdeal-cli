@@ -275,12 +275,15 @@ def enrich_products(
     rate = current_discount_rate(now)
     for product in products:
         entry = index.get(normalize_name(product.get("name") or ""))
-        if entry is None:
-            product["price"] = None
-            product["discounted_price"] = None
-            product["picture_url"] = None
-            continue
-        price = entry["price"]
-        product["price"] = price
-        product["discounted_price"] = _discounted(price, rate) if rate is not None else None
-        product["picture_url"] = entry["picture_url"]
+        if entry is not None:
+            # Fill-missing only: upstream GetStoreDetail values win.
+            if product.get("price") is None:
+                product["price"] = entry["price"]
+            if not product.get("picture_url"):
+                product["picture_url"] = entry["picture_url"]
+        price = product.get("price")
+        product["discounted_price"] = (
+            _discounted(price, rate)
+            if price is not None and rate is not None
+            else None
+        )

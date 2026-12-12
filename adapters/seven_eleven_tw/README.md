@@ -22,9 +22,16 @@ Upstream: `https://lovefood.openpoint.com.tw/LoveFood/api/…`
 - Categories ride along in stock responses (`CategoryStockItems`);
   no separate category fetch is made.
 
-Nearby results carry category summaries (name/qty, **no item list**);
-item-level products/names/prices come from `GetStoreDetail` via
-`duskdeal store`. Stock payloads carry no address, coordinates, or
+Nearby results carry category summaries (name/qty, **no item list**
+upstream); during enrichment (after `filter_zero`/`limit` slicing)
+each stocked store is backfilled from `GetStoreDetail` — in parallel,
+fail-soft — so products/names/prices are filled in, while
+`enrich=False` summaries remain category-only. Search merged near
+hits receive the same backfill after merging/slicing; near hits
+missing from the nearby list are resolved per store via
+`GetStoreDetail` (zero stock → `total_qty: 0`/`live`, failure →
+null + warning). `duskdeal store` still
+uses `GetStoreDetail` directly. Stock payloads carry no address, coordinates, or
 timestamp: address + coordinates are enriched online via
 `GetStoreByAddress` (by store number), and `updated_at` is the
 Asia/Taipei retrieval time of the live snapshot. (No `phone` field is
@@ -43,13 +50,18 @@ still shown; only the discounted price is `null`.
 
 ## Prices & catalog
 
-- Prices: `GET https://www.7-11.com.tw/freshfoods/Read_Food_xml_hot.aspx`
+- Prices/pictures/codes: `GetStoreDetail` `ItemList` fields
+  (`ItemNo`/`Price`/`ItemImageUrl`) are primary for product
+  `code`/`price`/`picture_url`. The freshfoods feed
+  (`GET https://www.7-11.com.tw/freshfoods/Read_Food_xml_hot.aspx`
   per fresh-food category, matched by normalized-exact product name
-  (NFKC-folded, case/whitespace/punctuation-insensitive); a price is
-  reported only when all matches agree on one valid price.
-  `discounted_price = round(price * discount_rate)`
-  (half-up, current window). The feed has no product code, so
-  `get_product_by_id` is unsupported (`None`).
+  — NFKC-folded, case/whitespace/punctuation-insensitive; a feed
+  price is used only when all matches agree on one valid price)
+  fills only missing `price`/`picture_url` and never overwrites
+  upstream values. `discounted_price = round(final_price *
+  discount_rate)` (half-up, current window). The feed-by-name lookup
+  has no product code, so `get_product_by_id` is unsupported
+  (`None`); stock product codes come from `ItemNo`.
 - Stores: `GetStoreByAddress` searched by address/name keyword or store
   number. There is no nationwide listing endpoint, so `list_stores()`
   returns `[]`.

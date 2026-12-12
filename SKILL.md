@@ -11,7 +11,7 @@ description: 使用 duskdeal CLI 查台灣超商即期折價與庫存。當使�
 
 | 使用者需求 | 指令 |
 |---|---|
-| 附近有什麼折價 | `duskdeal nearby --address "<地址>" --limit 5 --compact`，或 `--lat/--lng` |
+| 附近有什麼折價 | `duskdeal nearby --address "<地址>" --limit 5`，或 `--lat/--lng` |
 | 某間門市的品名明細 | `duskdeal store <chain> <store_id> --lat .. --lng ..`（先 nearby/search 拿到 store_id） |
 | 用店名／地址關鍵字找門市（全台目錄） | `duskdeal search "<關鍵字>"` |
 
@@ -19,15 +19,15 @@ chain：`seven-eleven-tw`、`family-mart-tw`、`all`（`all` 僅 `nearby`/`searc
 
 ## 省 token 的用量紀律
 
-- 一律加 `--limit`：`nearby` 建議 5、`search` 建議 5–10。`nearby` 預設不限制筆數，一次可回幾十家門市，非常燒 token。
-- AI 讀取時一律加 `--compact`（移除 `picture_url` 與經緯度）；只需去圖時用 `--no-pictures`。`picture_url` 對文字回答無用。
-- 先 `--limit 5` 粗查，有興趣再對該門市跑 `store` 看品名，不要一次展開所有門市明細。
+- 預設就有 `--limit`：`nearby` 預設 5、`search` 預設 10；要全部門市再加 `--no-limit`（`--limit 0` 則不查上游直接回空）。
+- 預設即 compact（移除 `picture_url` 與經緯度）；要圖加 `--pictures`（僅加回圖片，座標仍移除），要座標加 `--coordinates`（僅加回座標，圖片仍移除），全量加 `--coordinates --pictures`，`--no-pictures` 強制去圖。`picture_url` 對文字回答無用。
+- `nearby` 預設 limit 5 已限制逐店補品名的呼叫數與輸出量，不要一次展開所有門市；需要全部再加 `--no-limit`。
 - 目錄／價格／geocode 等慢變資料有磁碟快取（`~/.cache/duskdeal/`，`doctor` 可看狀態），重複查詢會快很多；要強制即時資料時加 `--no-cache`。即時庫存數量永遠是現查，不會被快取。
 
 ## 語意陷阱（help 看不到）
 
-- **`search` 的 `total_qty: null` 是「沒查庫存」，不是 0；`0` 是真的查了、是零。** `search` 是全台目錄比對，只有參考座標 3 公里內的命中才合併即時庫存；遠方命中的 `total_qty`、`categories`、`updated_at` 皆 null/空，那表示未查詢，不得向使用者說「沒貨」。例外：近距離命中若合併查詢成功但不在庫存清單裡，全家上游會省略零庫存門市，故回 `total_qty: 0`、`stock_source: "live"`（id 為目錄 pkeynew），這是已查詢的零庫存，可以說「查過了、目前沒貨」。若合併失敗會有 warning 且維持 null。
-- **7-11 的 `nearby` 只有分類數量，沒有品名。** 要列出商品名稱/價格，必須再對該店跑 `duskdeal store seven-eleven-tw <store_id> --lat .. --lng ..`。全家 `nearby` 即含品名。
+- **`search` 的 `total_qty: null` 是「沒查庫存」，不是 0；`0` 是真的查了、是零。** `search` 是全台目錄比對，只有參考座標 3 公里內的命中才合併即時庫存；遠方命中的 `total_qty`、`categories`、`updated_at` 皆 null/空，那表示未查詢，不得向使用者說「沒貨」。例外：近距離命中若合併查詢成功但不在庫存清單裡，全家上游會省略零庫存門市，故回 `total_qty: 0`、`stock_source: "live"`（id 為目錄 pkeynew），這是已查詢的零庫存，可以說「查過了、目前沒貨」。若合併失敗會有 warning 且維持 null。7-11 近距離合併命中會再逐店呼叫 `GetStoreDetail` 補品名（fail-soft，查失敗保留分類彙總）；近距離命中若不在 nearby 清單裡，會逐店查 `GetStoreDetail`（有貨回品名、零庫存回 `total_qty: 0`/`live`、失敗維持 null 並附 warning）。
+- **7-11 的 `nearby` enrich 時會逐店呼叫 `GetStoreDetail` 補品名/價格（fail-soft，查失敗保留分類彙總）；`enrich=False` 時則只有分類數量。** 單店明細或零庫存仍用 `duskdeal store seven-eleven-tw <store_id> --lat .. --lng ..`。全家 `nearby` 即含品名。
 - **折扣時段（Asia/Taipei）**：7-11 i珍食 65折 10:00–17:00 與 20:00–03:00、8折 19:00–19:59，其餘時段 `discount_rate` 與折後價為 `null`（不是猜測值，照實呈現）；全家友善食光 17:00 起釋出、固定 7折（`discount_rate: 0.7`）。
 - **`updated_at` 兩家意義不同**：7-11 是本次查詢的當下時間（台北時間）即「查到的時刻」；全家是上游 `updateDate`（門市資料更新時間）。引用時分開說明。
 - **全家零庫存門市**：門市存在但賣完時，`store family-mart-tw <pkeynew>`（含不給座標時以目錄座標解析）回 `total_qty: 0` 的門市而不是 `store_not_found`；只有目錄真的查無此店才回 not_found。裸 `oldPKey`（如 007122）在零庫存時靠先前有貨時學到的 id 對應（disk cache，30 天）回零庫存門市；從未記錄過的 oldPKey 則以指定門市查詢取得身分再對目錄解析，同樣回零庫存門市而不是誤報失敗。
@@ -40,9 +40,9 @@ chain：`seven-eleven-tw`、`family-mart-tw`、`all`（`all` 僅 `nearby`/`searc
 使用者：「信義區附近有什麼 i珍食？」
 
 ```bash
-duskdeal nearby --address "臺北市信義區信義路五段7號 台北101" --chain seven-eleven-tw --limit 5 --compact
+duskdeal nearby --address "臺北市信義區信義路五段7號 台北101" --chain seven-eleven-tw --limit 5
 # 從結果挑最近一家的 store_id，再查品名：
-duskdeal store seven-eleven-tw <store_id> --address "臺北市信義區信義路五段7號 台北101" --compact
+duskdeal store seven-eleven-tw <store_id> --address "臺北市信義區信義路五段7號 台北101"
 ```
 
 回答時以「門市名 + 距離 + 分類/品名 + 折扣率（若有）」呈現，並附上 updated_at 與庫存易變提醒。

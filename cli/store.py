@@ -49,13 +49,27 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         help="address to geocode into coordinates near the store "
         "(overrides --lat/--lng)",
     )
+    # --pictures/--coordinates compose under compact (default on);
+    # --no-pictures wins over --pictures (see output.slim).
     parser.add_argument(
         "--compact", action="store_true",
-        help="strip picture_url and coordinates to save tokens",
+        default=True,
+        help="strip picture_url and coordinates (default; use "
+        "--pictures/--coordinates to add fields back)",
+    )
+    parser.add_argument(
+        "--coordinates", action="store_true",
+        help="include latitude/longitude even in compact mode "
+        "(picture_url still stripped unless --pictures)",
+    )
+    parser.add_argument(
+        "--pictures", action="store_true",
+        help="include picture_url even in compact mode (coordinates "
+        "still stripped unless --coordinates)",
     )
     parser.add_argument(
         "--no-pictures", action="store_true",
-        help="strip picture_url fields",
+        help="strip picture_url fields (overrides --pictures)",
     )
     parser.add_argument(
         "--no-cache", action="store_true",
@@ -110,7 +124,9 @@ def run(args: argparse.Namespace) -> int:
 
     emit(slim_payload(
         {"command": "store", "store": store, "warnings": warnings},
-        compact=getattr(args, "compact", False),
+        compact=getattr(args, "compact", True),
         no_pictures=getattr(args, "no_pictures", False),
+        pictures=getattr(args, "pictures", False),
+        coordinates=getattr(args, "coordinates", False),
     ))
     return 0

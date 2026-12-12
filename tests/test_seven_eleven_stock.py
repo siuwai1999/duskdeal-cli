@@ -453,6 +453,155 @@ def test_nearby_category_without_itemlist_is_preserved(monkeypatch):
     assert category["subcategories"][0]["products"] == []
 
 
+def test_nearby_live_fills_product_names_from_store_detail(monkeypatch):
+    """Nearby summaries (no ItemList) are backfilled from GetStoreDetail."""
+    set_credentials(monkeypatch)
+    monkeypatch.setattr(
+        "adapters.seven_eleven_tw.catalog.current_discount_rate",
+        lambda now=None: 0.65,
+    )
+    nearby_payload = {
+        "isSuccess": True,
+        "element": {
+            "StoreStockItemList": [
+                {
+                    "StoreNo": "254878",
+                    "StoreName": "一零一",
+                    "Distance": 10,
+                    "RemainingQty": 2,
+                    "CategoryStockItems": [
+                        {"NodeID": 166, "Name": "三角飯糰", "RemainingQty": 2}
+                    ],
+                }
+            ]
+        },
+    }
+    detail_payload = {
+        "isSuccess": True,
+        "element": {
+            "StoreStockItem": {
+                "StoreNo": "254878",
+                "StoreName": "一零一",
+                "Distance": 10,
+                "RemainingQty": 2,
+                "CategoryStockItems": [
+                    {
+                        "NodeID": 166,
+                        "Name": "三角飯糰",
+                        "RemainingQty": 2,
+                        "ItemList": [
+                            {"ItemNo": "508083", "ItemName": "鮭魚飯糰", "RemainingQty": 2, "Price": 79.0, "ItemImageUrl": "https://example.test/508083.jpg"}
+                        ],
+                    }
+                ],
+            }
+        },
+    }
+    http = FakeHTTP(nearby_payload=nearby_payload, detail_payload=detail_payload)
+
+    stores = stock.nearby_stock(25.033, 121.565, session=http)
+
+    assert stores[0]["total_qty"] == 2
+    products = stores[0]["categories"][0]["subcategories"][0]["products"]
+    assert products == [{
+        "code": "508083", "name": "鮭魚飯糰", "qty": 2,
+        "price": 79, "discounted_price": 51,
+        "picture_url": "https://example.test/508083.jpg",
+    }]
+    detail_posts = http.posts_to("GetStoreDetail")
+    assert len(detail_posts) == 1
+    assert detail_posts[0]["json"]["StoreNo"] == "254878"
+
+
+def test_nearby_live_keeps_summary_when_store_detail_fails(monkeypatch):
+    """Detail backfill is fail-soft: a 500 keeps the category summary."""
+    set_credentials(monkeypatch)
+    nearby_payload = {
+        "isSuccess": True,
+        "element": {
+            "StoreStockItemList": [
+                {
+                    "StoreNo": "254878",
+                    "StoreName": "一零一",
+                    "Distance": 10,
+                    "RemainingQty": 2,
+                    "CategoryStockItems": [
+                        {"NodeID": 166, "Name": "三角飯糰", "RemainingQty": 2}
+                    ],
+                }
+            ]
+        },
+    }
+    http = FakeHTTP(nearby_payload=nearby_payload, detail_statuses=[500])
+
+    stores = stock.nearby_stock(25.033, 121.565, session=http)
+
+    category = stores[0]["categories"][0]
+    assert category["qty"] == 2
+    assert category["subcategories"][0]["products"] == []
+    assert stores[0]["total_qty"] == 2
+
+
+def test_enrich_stores_fills_product_names(monkeypatch):
+    """enrich_stores() backfills product names on summary stores."""
+    set_credentials(monkeypatch)
+    monkeypatch.setattr(
+        "adapters.seven_eleven_tw.catalog.current_discount_rate",
+        lambda now=None: 0.65,
+    )
+    detail_payload = {
+        "isSuccess": True,
+        "element": {
+            "StoreStockItem": {
+                "StoreNo": "254878",
+                "StoreName": "一零一",
+                "Distance": 10,
+                "RemainingQty": 2,
+                "CategoryStockItems": [
+                    {
+                        "NodeID": 166,
+                        "Name": "三角飯糰",
+                        "RemainingQty": 2,
+                        "ItemList": [
+                            {"ItemNo": "508083", "ItemName": "鮭魚飯糰", "RemainingQty": 2, "Price": 79.0, "ItemImageUrl": "https://example.test/508083.jpg"}
+                        ],
+                    }
+                ],
+            }
+        },
+    }
+    http = FakeHTTP(detail_payload=detail_payload)
+    store = {
+        "chain": "seven-eleven-tw",
+        "store_id": "254878",
+        "name": "一零一",
+        "address": "台北市信義路1號",
+        "latitude": 25.033,
+        "longitude": 121.565,
+        "distance_m": 10,
+        "total_qty": 2,
+        "categories": [
+            {
+                "code": "166",
+                "name": "三角飯糰",
+                "qty": 2,
+                "subcategories": [
+                    {"code": "166", "name": "三角飯糰", "qty": 2, "products": []}
+                ],
+            }
+        ],
+    }
+
+    stock.enrich_stores([store], 25.033, 121.565, session=http)
+
+    products = store["categories"][0]["subcategories"][0]["products"]
+    assert products == [{
+        "code": "508083", "name": "鮭魚飯糰", "qty": 2,
+        "price": 79, "discounted_price": 51,
+        "picture_url": "https://example.test/508083.jpg",
+    }]
+
+
 def test_nearby_without_credentials_raises_and_makes_no_network_calls():
     """No static fallback: without credentials the adapter fails loudly."""
     http = FakeHTTP()
@@ -562,6 +711,30 @@ def test_enrich_products_uses_time_based_discount(monkeypatch):
     assert products2[0]["discounted_price"] is None
 
 
+def test_enrich_products_keeps_upstream_price_when_feed_misses(monkeypatch):
+    """Feed miss must not wipe upstream Price/ItemImageUrl; discount still derives."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from adapters.seven_eleven_tw import catalog as seven_catalog
+
+    monkeypatch.setattr(
+        seven_catalog, "_load_price_index",
+        lambda session=None: {},
+    )
+
+    products = [{"code": "508083", "name": "鮭魚飯糰", "qty": 1,
+                 "price": 35, "discounted_price": None,
+                 "picture_url": "https://example.test/up.jpg"}]
+    seven_catalog.enrich_products(
+        products, now=datetime(2026, 12, 12, 19, 30, tzinfo=ZoneInfo("Asia/Taipei"))
+    )
+
+    assert products[0]["price"] == 35
+    assert products[0]["picture_url"] == "https://example.test/up.jpg"
+    assert products[0]["discounted_price"] == 28
+
+
 def test_fill_store_info_enriches_address_and_coords(monkeypatch):
     """Stock payloads lack address/coords; _fill_store_info must fill
     them from the official store-search source (by store number)."""
@@ -646,6 +819,188 @@ def test_search_stores_merges_live_stock_near_reference(monkeypatch):
     assert far["total_qty"] is None
     assert far["categories"] == []
     assert far["stock_source"] is None
+
+
+def test_search_stores_backfills_product_names_on_merged_hits(monkeypatch):
+    """Near search hits merged from enrich=False summaries get product
+    names backfilled from GetStoreDetail, like nearby/store."""
+    set_credentials(monkeypatch)
+    monkeypatch.setattr(
+        "adapters.seven_eleven_tw.catalog.current_discount_rate",
+        lambda now=None: 0.65,
+    )
+    monkeypatch.setattr(
+        stock, "stores_by_keyword",
+        lambda keyword, **kw: [
+            {"store_id": "254878", "name": "一零一",
+             "address": "台北市信義路1號",
+             "latitude": 25.033, "longitude": 121.565,
+             "chain": "seven-eleven-tw"},
+        ],
+    )
+    monkeypatch.setattr(
+        stock, "_nearby_stock_live",
+        lambda lat, lng, http, timeout, fill_info=True: [{
+            "chain": "seven-eleven-tw", "store_id": "254878", "name": "一零一",
+            "address": None, "latitude": None, "longitude": None,
+            "distance_m": 0.0, "updated_at": "2026-12-12T13:00:00+08:00",
+            "discount_rate": 0.65, "total_qty": 2,
+            "categories": [{
+                "code": "166", "name": "三角飯糰", "qty": 2,
+                "subcategories": [
+                    {"code": "166", "name": "三角飯糰", "qty": 2, "products": []}
+                ],
+            }],
+            "stock_source": "live",
+        }],
+    )
+    http = FakeHTTP(detail_payload={
+        "isSuccess": True,
+        "element": {
+            "StoreStockItem": {
+                "StoreNo": "254878",
+                "StoreName": "一零一",
+                "Distance": 0,
+                "RemainingQty": 2,
+                "CategoryStockItems": [
+                    {
+                        "NodeID": 166,
+                        "Name": "三角飯糰",
+                        "RemainingQty": 2,
+                        "ItemList": [
+                            {"ItemNo": "508083", "ItemName": "鮭魚飯糰",
+                             "RemainingQty": 2, "Price": 79.0,
+                             "ItemImageUrl": "https://example.test/508083.jpg"}
+                        ],
+                    }
+                ],
+            }
+        },
+    })
+
+    hits = stock.search_stores("一零一", 25.033, 121.565, session=http)
+
+    hit = hits[0]
+    assert hit["total_qty"] == 2
+    products = hit["categories"][0]["subcategories"][0]["products"]
+    assert products == [{
+        "code": "508083", "name": "鮭魚飯糰", "qty": 2,
+        "price": 79, "discounted_price": 51,
+        "picture_url": "https://example.test/508083.jpg",
+    }]
+    assert len(http.posts_to("GetStoreDetail")) == 1
+
+
+def test_search_stores_fetches_detail_for_near_hit_missing_from_nearby(monkeypatch):
+    """Near hits absent from the (truncated) nearby list are resolved
+    with their own GetStoreDetail instead of staying null."""
+    set_credentials(monkeypatch)
+    monkeypatch.setattr(
+        "adapters.seven_eleven_tw.catalog.current_discount_rate",
+        lambda now=None: 0.65,
+    )
+    monkeypatch.setattr(
+        stock, "stores_by_keyword",
+        lambda keyword, **kw: [
+            {"store_id": "254878", "name": "一零一",
+             "address": "台北市信義路1號",
+             "latitude": 25.033, "longitude": 121.565,
+             "chain": "seven-eleven-tw"},
+        ],
+    )
+    monkeypatch.setattr(
+        stock, "_nearby_stock_live",
+        lambda lat, lng, http, timeout, fill_info=True: [],
+    )
+    http = FakeHTTP(detail_payload={
+        "isSuccess": True,
+        "element": {
+            "StoreStockItem": {
+                "StoreNo": "254878",
+                "StoreName": "一零一",
+                "Distance": 0,
+                "RemainingQty": 2,
+                "CategoryStockItems": [
+                    {
+                        "NodeID": 166,
+                        "Name": "三角飯糰",
+                        "RemainingQty": 2,
+                        "ItemList": [
+                            {"ItemNo": "508083", "ItemName": "鮭魚飯糰",
+                             "RemainingQty": 2, "Price": 79.0,
+                             "ItemImageUrl": "https://example.test/508083.jpg"}
+                        ],
+                    }
+                ],
+            }
+        },
+    })
+
+    hits = stock.search_stores("一零一", 25.033, 121.565, session=http)
+
+    hit = hits[0]
+    assert hit["total_qty"] == 2
+    assert hit["stock_source"] == "live"
+    products = hit["categories"][0]["subcategories"][0]["products"]
+    assert products == [{
+        "code": "508083", "name": "鮭魚飯糰", "qty": 2,
+        "price": 79, "discounted_price": 51,
+        "picture_url": "https://example.test/508083.jpg",
+    }]
+    assert len(http.posts_to("GetStoreDetail")) == 1
+
+
+def test_search_stores_near_hit_detail_zero_stock_is_live_zero(monkeypatch):
+    """A near hit absent from nearby whose detail shows zero stock is
+    queried-zero (total_qty 0 / live), not null."""
+    set_credentials(monkeypatch)
+    monkeypatch.setattr(
+        "adapters.seven_eleven_tw.catalog.current_discount_rate",
+        lambda now=None: 0.65,
+    )
+    monkeypatch.setattr(
+        stock, "stores_by_keyword",
+        lambda keyword, **kw: [
+            {"store_id": "254878", "name": "一零一",
+             "address": "台北市信義路1號",
+             "latitude": 25.033, "longitude": 121.565,
+             "chain": "seven-eleven-tw"},
+        ],
+    )
+    monkeypatch.setattr(
+        stock, "_nearby_stock_live",
+        lambda lat, lng, http, timeout, fill_info=True: [],
+    )
+    http = FakeHTTP(detail_payload={
+        "isSuccess": True,
+        "element": {
+            "StoreStockItem": {
+                "StoreNo": "254878",
+                "StoreName": "一零一",
+                "Distance": 0,
+                "RemainingQty": 0,
+                "CategoryStockItems": [
+                    {
+                        "NodeID": 166,
+                        "Name": "三角飯糰",
+                        "RemainingQty": 0,
+                        "ItemList": [
+                            {"ItemNo": "508083", "ItemName": "鮭魚飯糰",
+                             "RemainingQty": 0, "Price": 79.0,
+                             "ItemImageUrl": "https://example.test/508083.jpg"}
+                        ],
+                    }
+                ],
+            }
+        },
+    })
+
+    hits = stock.search_stores("一零一", 25.033, 121.565, session=http)
+
+    hit = hits[0]
+    assert hit["total_qty"] == 0
+    assert hit["categories"] == []
+    assert hit["stock_source"] == "live"
 
 
 def test_store_stock_nonexistent_store_returns_none(monkeypatch):
