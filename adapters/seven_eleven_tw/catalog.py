@@ -137,7 +137,7 @@ def _load_price_index(session: Any = None) -> dict[str, dict | None]:
 
     # Categories are independent feeds; fetch concurrently, then
     # merge in category order so conflict detection is deterministic.
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=len(CATEGORIES)) as pool:
         fetched = list(pool.map(fetch_category, enumerate(CATEGORIES)))
 
     index: dict[str, dict | None] = {}

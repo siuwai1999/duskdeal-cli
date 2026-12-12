@@ -366,7 +366,7 @@ def _fill_store_info(stores: list[dict], latitude, longitude, http, timeout) -> 
             )
             return store, match
 
-        with ThreadPoolExecutor(max_workers=min(8, len(missing))) as pool:
+        with ThreadPoolExecutor(max_workers=min(16, len(missing))) as pool:
             for store, match in pool.map(fetch, missing):
                 if match is None:
                     continue

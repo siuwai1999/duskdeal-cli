@@ -119,10 +119,35 @@ def store_stock(
     The upstream API only queries by coordinates, so the store is
     matched by its ``oldPKey`` among the nearby results; pass
     coordinates at (or near) the store.
+
+    The catalog directory id (``pkeynew``, as returned by ``search``
+    for stores far from the reference point) is also accepted: it is
+    resolved through the catalog entry's coordinates + name back to
+    the stock ``oldPKey`` entry.
     """
     for store in nearby_stock(latitude, longitude, timeout=timeout, session=session):
         if store["store_id"] == store_id:
             return store
+
+    try:
+        catalog_hit = family_catalog.get_store(str(store_id), session=session)
+    except Exception:
+        catalog_hit = None
+    if (
+        catalog_hit
+        and catalog_hit.get("latitude") is not None
+        and catalog_hit.get("longitude") is not None
+    ):
+        for store in nearby_stock(
+            catalog_hit["latitude"],
+            catalog_hit["longitude"],
+            timeout=timeout,
+            session=session,
+        ):
+            if normalize_name(store.get("name") or "") == normalize_name(
+                catalog_hit.get("name") or ""
+            ):
+                return store
     return None
 
 
@@ -254,6 +279,10 @@ def search_stores(
     for hit in hits:
         match = stock_by_name.get(normalize_name(hit.get("name") or ""))
         if match is not None:
+            # Directory ids (pkeynew) cannot always be used with the
+            # stock API; replace with the stock oldPKey so that
+            # search -> store chaining works for merged hits.
+            hit["store_id"] = match.get("store_id", hit.get("store_id"))
             for field in (
                 "total_qty", "categories", "discount_rate",
                 "stock_source", "updated_at",

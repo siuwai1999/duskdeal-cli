@@ -18,6 +18,7 @@ failures stay exit 0 with warnings in the success payload.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 
 from adapters import registry
 from adapters.base import AdapterError
@@ -90,16 +91,26 @@ def _collect(args: argparse.Namespace) -> tuple[list[dict], list[str], bool]:
         else [registry.get(args.chain)]
     )
 
+    def fetch(adapter):
+        try:
+            return adapter.search(keyword_lower, args.lat, args.lng), None
+        except AdapterError as exc:
+            return None, exc
+
+    # Chains are independent upstreams; query them concurrently and
+    # reassemble in registry order for deterministic output.
+    with ThreadPoolExecutor(max_workers=len(selected)) as pool:
+        results = list(pool.map(fetch, selected))
+
     all_stores: list[dict] = []
     failures: list[str] = []
     successes = 0
-    for adapter in selected:
-        try:
-            all_stores.extend(adapter.search(keyword_lower, args.lat, args.lng))
-            successes += 1
-        except AdapterError as exc:
+    for adapter, (chain_stores, exc) in zip(selected, results):
+        if exc is not None:
             failures.append(f"{adapter.display_name}: {exc}")
             continue
+        successes += 1
+        all_stores.extend(chain_stores or [])
 
     all_stores.sort(key=_distance_key)
 

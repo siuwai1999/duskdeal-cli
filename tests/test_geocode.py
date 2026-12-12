@@ -59,7 +59,8 @@ def test_geocode_address_parses_first_result():
     assert (lat, lng) == (22.6247842, 120.2847437)
     url, params, headers = session.calls[0]
     assert url == "https://nominatim.openstreetmap.org/search"
-    assert params["q"] == "高雄市鹽埕區大勇路106號"
+    # House-number addresses query the house-first spelling first.
+    assert params["q"] == "106號, 大勇路, 鹽埕區, 高雄市"
     assert params["format"] == "jsonv2"
     assert "duskdeal-cli" in headers["User-Agent"]
 
@@ -77,7 +78,9 @@ def test_geocode_address_falls_back_to_house_number_first():
     session = VariantSession()
     lat, lng = geocode_address("高雄市鹽埕區大勇路106號", session=session)
     assert (lat, lng) == (22.6247842, 120.2847437)
-    assert session.calls[1][1]["q"] == "106號, 大勇路, 鹽埕區, 高雄市"
+    # House-number-first spelling is tried immediately for such addresses.
+    assert session.calls[0][1]["q"] == "106號, 大勇路, 鹽埕區, 高雄市"
+    assert len(session.calls) == 1
 
 
 def test_geocode_address_not_found():

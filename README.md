@@ -238,7 +238,9 @@ needs its own credential import can add its own hook later.)
   (batched, exact-match only; name fallback strips the 配貨 prefix).
   Store list: `POST https://family.map.com.tw/famiport/api/dropdownlist/Select_StoreName`
   with `{"store": ""}` (its `pkeynew` id is not always the stock
-  API's `oldPKey`).
+  API's `oldPKey`: merged search hits carry the stock id, far hits
+  carry `pkeynew`, and `store` accepts either — `pkeynew` is
+  resolved back via the catalog entry's coordinates/name).
 
 ### 7-ELEVEN Taiwan （i珍食）
 - API: `https://lovefood.openpoint.com.tw/LoveFood/api/...`, called

@@ -116,6 +116,28 @@ def test_store_stock_matches_by_id():
     assert store_stock("999999", 22.62477, 120.28468, session=session) is None
 
 
+def test_store_stock_accepts_catalog_pkeynew(monkeypatch):
+    """Search hits far from the reference carry the directory pkeynew
+    (e.g. 022915); store_stock must resolve it back to the stock
+    oldPKey entry instead of report-not-found."""
+    from adapters.family_mart_tw import stock as family_stock
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "get_store",
+        lambda store_id, session=None: {
+            "store_id": "022915", "name": "全家高雄大仁店",
+            "address": "高雄市鹽埕區大仁路59號",
+            "latitude": 22.625015, "longitude": 120.285308,
+            "chain": "family-mart-tw",
+        } if store_id == "022915" else None,
+    )
+    session = FakeSession(PAYLOAD)
+    store = store_stock("022915", 22.62477, 120.28468, session=session)
+    assert store is not None
+    assert store["store_id"] == "007122"
+    assert store["name"] == "全家高雄大仁店"
+
+
 def test_search_stores_merges_live_stock(monkeypatch):
     """Nationwide directory hits near the reference point carry the
     same stock fields as nearby; far hits carry null stock fields."""
@@ -140,6 +162,9 @@ def test_search_stores_merges_live_stock(monkeypatch):
     )
     by_name = {h["name"]: h for h in hits}
     near = by_name["全家高雄大仁店"]
+    # Merged hits carry the stock oldPKey (007122), not the directory
+    # pkeynew (022915), so search -> store chaining works.
+    assert near["store_id"] == "007122"
     assert near["total_qty"] == 3
     assert near["categories"] and near["stock_source"] == "live"
     assert near["discount_rate"] == 0.7

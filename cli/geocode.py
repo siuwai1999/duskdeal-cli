@@ -67,7 +67,9 @@ def _query_variants(address: str) -> list[str]:
         road = match.group(5)
         house = match.group(6) + "號"
         if road:
-            variants.append(f"{house}, {road}, {town}, {city}")
+            # Known-good spelling for house-number addresses; try it
+            # first to save a round trip (and the inter-query delay).
+            variants.insert(0, f"{house}, {road}, {town}, {city}")
 
     road_only = re.sub(r"\d+\s*號.*$", "", address).strip()
     if road_only and road_only not in variants:
