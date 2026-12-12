@@ -13,6 +13,7 @@ import argparse
 
 from adapters import registry
 from adapters.base import AdapterError, MissingCoordinatesError
+from cli.geocode import AddressNotFoundError, GeocodeError, resolve_coordinates
 from output.json import emit, emit_error
 
 
@@ -36,11 +37,31 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         type=float,
         help=f"longitude near the store{coord_hint}",
     )
+    parser.add_argument(
+        "--address",
+        help="address to geocode into coordinates near the store "
+        "(overrides --lat/--lng)",
+    )
     parser.set_defaults(func=run)
 
 
 def run(args: argparse.Namespace) -> int:
     adapter = registry.get(args.chain)
+
+    # An explicit address resolves to coordinates up front; when it is
+    # absent, lat/lng pass through untouched so each adapter keeps its
+    # own missing-coordinates policy (required vs. defaulted).
+    if getattr(args, "address", None):
+        try:
+            coords = resolve_coordinates(args.address, args.lat, args.lng)
+        except AddressNotFoundError as exc:
+            emit_error("address_not_found", str(exc))
+            return 1
+        except GeocodeError as exc:
+            emit_error("upstream_error", str(exc))
+            return 2
+        if coords is not None:
+            args.lat, args.lng = coords
 
     try:
         store, warnings = adapter.store_detail(args.store_id, args.lat, args.lng)

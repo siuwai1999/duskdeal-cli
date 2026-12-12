@@ -11,7 +11,8 @@ import argparse
 
 from adapters import registry
 from adapters.base import AdapterError
-from output.json import emit
+from cli.geocode import AddressNotFoundError, GeocodeError, resolve_coordinates
+from output.json import emit, emit_error
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -34,6 +35,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         type=float,
         default=121.565,
         help="reference longitude for distance calculation (default: Taipei City Hall)",
+    )
+    parser.add_argument(
+        "--address",
+        help="address to geocode into the reference coordinates "
+        "(overrides --lat/--lng)",
     )
     parser.add_argument(
         "--limit",
@@ -74,9 +80,25 @@ def _collect(args: argparse.Namespace) -> list[dict]:
 
 def run(args: argparse.Namespace) -> int:
     """Search for stores by keyword and return nearby discounted items."""
+    try:
+        coords = resolve_coordinates(
+            getattr(args, "address", None), args.lat, args.lng
+        )
+    except AddressNotFoundError as exc:
+        emit_error("address_not_found", str(exc))
+        return 1
+    except GeocodeError as exc:
+        emit_error("upstream_error", str(exc))
+        return 2
+    if coords is not None:
+        args.lat, args.lng = coords
+
+    query = {"keyword": args.keyword, "chain": args.chain, "lat": args.lat, "lng": args.lng}
+    if getattr(args, "address", None):
+        query["address"] = args.address
     emit({
         "command": "search",
-        "query": {"keyword": args.keyword, "chain": args.chain, "lat": args.lat, "lng": args.lng},
+        "query": query,
         "stores": _collect(args),
         "warnings": [],
     })
@@ -89,6 +111,7 @@ def search_stores_by_keyword(
     lat: float = 25.033,
     lng: float = 121.565,
     limit: int = 10,
+    address: str | None = None,
 ) -> list[dict]:
     """Programmatic API for searching stores by keyword.
 
@@ -98,11 +121,17 @@ def search_stores_by_keyword(
         lat: Reference latitude
         lng: Reference longitude
         limit: Maximum number of results
+        address: Address to geocode into the reference coordinates
+            (overrides lat/lng when given)
 
     Returns:
         List of store dictionaries with near-expiry stock info
     """
     args = argparse.Namespace(
-        keyword=keyword, chain=chain, lat=lat, lng=lng, limit=limit
+        keyword=keyword, chain=chain, lat=lat, lng=lng, limit=limit,
+        address=address,
     )
+    coords = resolve_coordinates(address, lat, lng)
+    if coords is not None:
+        args.lat, args.lng = coords
     return _collect(args)

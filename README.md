@@ -13,6 +13,7 @@ bundled default, so end users need **no credentials at all**:
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 
+.venv/bin/duskdeal nearby --address "高雄市鹽埕區大勇路106號"
 .venv/bin/duskdeal nearby --lat 25.033 --lng 121.565 --chain seven-eleven-tw
 .venv/bin/duskdeal store seven-eleven-tw 280121 --lat 25.033 --lng 121.565
 .venv/bin/duskdeal nearby --lat 25.033 --lng 121.565 --chain family-mart-tw
@@ -128,14 +129,16 @@ secrets when the app updates.
 
 ```bash
 # Nearby discounted items (both chains; --chain seven-eleven-tw|family-mart-tw|all)
+# Location is --lat/--lng or --address (geocoded online; overrides lat/lng)
 duskdeal nearby --lat 25.033 --lng 121.565 [--limit N]
+duskdeal nearby --address "高雄市鹽埕區大勇路106號" [--limit N]
 
 # Stock at one store
 duskdeal store seven-eleven-tw 280121 --lat 25.033 --lng 121.565
-duskdeal store family-mart-tw 019399 --lat 25.033 --lng 121.565
+duskdeal store family-mart-tw 019399 --address "高雄市鹽埕區大仁路59號"
 
 # Search stores by name/address keyword
-duskdeal search "松" [--chain all] [--lat .. --lng ..] [--limit N]
+duskdeal search "松" [--chain all] [--lat .. --lng ..] [--address ..] [--limit N]
 
 # Credential setup / status
 duskdeal setup login        # interactive web login (GID only, see above)
