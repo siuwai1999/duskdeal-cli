@@ -566,3 +566,6 @@ def search_stores(
             hit["updated_at"] = None
     enrich_stores(merged, latitude, longitude, session=http)
     return SearchResults(hits, warnings=warnings)
+
+
+MODE_HANDLERS = {"direct": {"nearby": nearby_stock, "store": store_stock, "search": None}}

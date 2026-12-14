@@ -183,3 +183,20 @@ def test_search_stores_merges_live_stock(monkeypatch):
 def test_unexpected_payload_raises():
     with pytest.raises(FamilyMartError):
         nearby_stock(22.62477, 120.28468, session=FakeSession({"code": 0, "data": None}))
+
+
+def test_family_mart_declares_direct_only_mode():
+    from adapters import registry
+    from adapters.base import Mode
+    from adapters.family_mart_tw import stock as family_stock
+
+    adapter = registry.get("family-mart-tw")
+    assert adapter.modes == (Mode.DIRECT,)
+    assert adapter.mode_available(Mode.LOGIN) is False
+    assert family_stock.MODE_HANDLERS == {
+        "direct": {
+            "nearby": family_stock.nearby_stock,
+            "store": family_stock.store_stock,
+            "search": None,
+        }
+    }
