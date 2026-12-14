@@ -1,6 +1,6 @@
 # PX Mart 全聯惜食地圖 (`pxmart-tw`)
 
-全聯福利中心官方 App「惜食地圖」的即期折扣商品庫存：每日 **18:00–22:00（台灣時間）**開放查詢，`nearby` 只回有庫存的店，離峰時段回空結果（成功）。
+全聯福利中心官方 App「惜食地圖」的即期折扣商品庫存：每日 **18:00–22:00（台灣時間）**開放查詢，`nearby` 只回有庫存的店，離峰時段回空結果（成功）。此為上游開放時段——本 adapter 不以本機時間 gating，而是以 `goodsStock` 是否為 `null` 判讀是否已查詢。
 
 ## API
 
@@ -12,13 +12,16 @@
 | 時段外欄位 | 同端點照常回目錄，但每店 `goodsStock`/`goodsStockCount` 為 `null` |
 | 座標 | `mapX` 是**緯度**、`mapY` 是**經度**（與常見命名相反，以數值範圍 22–25.3 / 118–122 為準） |
 
+> [!WARNING]
+> 座標欄位命名與常見慣例相反：`mapX` 為緯度、`mapY` 為經度，請以數值範圍（22–25.3 / 118–122）為準，不要依欄名猜測。
+
 本 adapter 的語意與其他連鎖一致：`goodsStock` 為 dict = 已查詢（總量可為 0），為 `null` = 未查詢（`total_qty`/`stock_source` 回 `null`，不猜 0）。
 
 ## Authentication（需要自己的 App token，或改走 worker 代理）
 
-模式優先序為 **login → proxy**（見 `MODE_HANDLERS`）：先用本機 token 直連上游；本機無 token（auth missing）或 token 失效（auth expired，上游 401／`查無會員`／`重新登入`）時回退到 worker 資料代理——代理預設內建（worker URL 與共用金鑰隨 CLI 出貨，下載即用，對無本機憑證的使用者等於 proxy 先行）。設定 `DUSKDEAL_PXMART_PROXY_URL=""` 即停用代理走 login-only（不經第三方中繼的 opt-out，login 模式保留）。其他錯誤不回退。`has_login_credentials()` / `proxy_available()` 回報各模式可用性。
+模式優先序為 **login → proxy**（見 `MODE_HANDLERS`）：先用本機 token 直連上游；本機無 token（auth missing）或 token 失效（auth expired，上游 401/403、`查無會員`／`重新登入`）時回退到 worker 資料代理——代理預設內建（worker URL 與共用金鑰隨 CLI 出貨，下載即用，對無本機憑證的使用者等於 proxy 先行）。設定 `DUSKDEAL_PXMART_PROXY_URL=""` 即停用代理走 login-only（不經第三方中繼的 opt-out，login 模式保留）。其他錯誤不回退。`has_login_credentials()` / `proxy_available()` 回報各模式可用性。
 
-端點只驗 `token` header（配 `PxPay/*` User-Agent；membercode/deviceid 不驗證）。Token 需為 **PX Pay 官方 App 的 token**（JWT iss 為 `<手機>|<時間戳>|APP`），取得方式二選一：
+端點只驗 `token` header（配 `PxPay/*` User-Agent；membercode/deviceid 不驗證）。Token 需為 **PX Pay 官方 App 的 token**（JWT iss 為 `<手機>|<時間戳>|APP`；登入模組僅驗第三段 channel 為 `APP`，不驗手機/時間戳段），取得方式二選一：
 
 **方式一（推薦）：互動登入**——不需要抓包/root，模組會以手機號碼＋密碼＋簡訊驗證碼走官方 App 的原生登入流程（`checkMobile → checkDevice → smsValid → login`，請求體以 App 相同的加密封裝送出），成功後把 token 存入權限 0600 的私有檔，stock 查詢自動讀取（env 優先於私有檔）：
 
@@ -32,11 +35,14 @@ duskdeal setup --chain pxmart-tw login   # 等價：python -m adapters.pxmart_tw
 
 私有檔預設在 `~/.config/duskdeal/pxmart.env`（`--out` 可改路徑，`--force` 覆寫）。簡訊驗證碼有效時間約 2 分鐘，請收到後盡快輸入；同一支登入流程會先以 `checkMobile` 確認該號碼已是會員（未註冊請先在官方 App 註冊）。每次登入的每一步 request/response/錯誤（敏感欄位遮蔽，body 為加密後 wire 形式）都逐筆寫入同一個 log 檔（預設 `~/.local/state/duskdeal/pxmart-login.log`，`--log-file` 可改路徑），失敗時指令會印出該路徑，直接打開即可看是哪一步失敗。
 
-**方式二：從 App 流量複製**——在你自己的裝置上以官方 App 登入，從自己 App 流量的 HAR（Reqable/Charles/mitmproxy 等）任一 `alb.pxpay.com.tw` 請求複製 `token` header 值，注入環境變數（不要寫入任何會進 git 的檔案）：
+**方式二：從 App 流量複製**——在你自己的裝置上以官方 App 登入，從自己 App 流量的 HAR（Reqable/Charles/mitmproxy 等）任一 `alb.pxpay.com.tw` 請求複製 `token` header 值，注入環境變數：
 
 ```bash
 export DUSKDEAL_PXMART_TOKEN='<your app token>'
 ```
+
+> [!WARNING]
+> 不要把 HAR 或 env 檔寫入任何會進 git 的檔案。
 
 實測注意事項：
 
@@ -47,7 +53,14 @@ export DUSKDEAL_PXMART_TOKEN='<your app token>'
 
 未設本機 token 且停用 proxy（`DUSKDEAL_PXMART_PROXY_URL=""`）時，`nearby`/`store`/`search` 對本連鎖回 upstream error（`--chain all` 時為 warning，整體仍 exit 0）；catalog 查詢 fail-soft 回空。
 
-相關環境變數：`DUSKDEAL_PXMART_TOKEN`（本機 token）、`DUSKDEAL_PXMART_TOKEN_FILE`（私有 token 檔路徑，預設 `~/.config/duskdeal/pxmart.env`）、`DUSKDEAL_PXMART_PROXY_URL`（proxy 模式，見下；有內建預設，設為 `""` 停用）、`DUSKDEAL_PROXY_KEY`（worker 共用金鑰；有內建預設，env 可覆寫，`""` 不送金鑰標頭）。
+相關環境變數：
+
+| 變數 | 說明 |
+|---|---|
+| `DUSKDEAL_PXMART_TOKEN` | 本機 token |
+| `DUSKDEAL_PXMART_TOKEN_FILE` | 私有 token 檔路徑，預設 `~/.config/duskdeal/pxmart.env` |
+| `DUSKDEAL_PXMART_PROXY_URL` | proxy 模式（見下）；有內建預設，設為 `""` 停用 |
+| `DUSKDEAL_PROXY_KEY` | worker 共用金鑰；有內建預設，env 可覆寫，`""` 不送金鑰標頭 |
 
 ## Proxy 模式（worker 資料代理）
 
