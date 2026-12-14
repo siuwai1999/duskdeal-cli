@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import inspect
 import math
-import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -59,12 +58,10 @@ _STORE_INFO_NAMESPACE = "seven-store-info"
 
 CHAIN = "seven-eleven-tw"
 DISPLAY_NAME = "7-ELEVEN"
-PROXY_URL_ENV_VAR = "DUSKDEAL_711_PROXY_URL"
-# Private data-proxy worker base URL bundled with the CLI (the worker
-# formerly hosting the retired token broker; it now only forwards
-# whitelisted upstream JSON).  ``DUSKDEAL_711_PROXY_URL`` wins when
-# set; setting it empty disables the proxy.
-SEVEN_ELEVEN_PROXY_URL = "https://duskdeal-token-broker.siuwai.workers.dev"
+# No proxy URL constant here: the single source of truth is
+# ``auth.get_proxy_url()`` / ``auth.SEVEN_ELEVEN_PROXY_URL`` (env
+# ``DUSKDEAL_711_PROXY_URL``, then mall.env, then the auth constant,
+# which is empty — no bundled default host).
 # Store lookup without coordinates falls back to Taipei City Hall
 # (see store_with_warnings below).
 DEFAULT_COORDINATES = (25.033, 121.565)
@@ -99,14 +96,18 @@ def has_login_credentials() -> bool:
 
 
 def _proxy_base_url() -> str:
-    if PROXY_URL_ENV_VAR in os.environ:
-        return os.environ[PROXY_URL_ENV_VAR].strip().rstrip("/")
-    return (SEVEN_ELEVEN_PROXY_URL or "").strip().rstrip("/")
+    # Delegates to auth (single source of truth); see auth.get_proxy_url.
+    return auth.get_proxy_url() or ""
 
 
 def proxy_available() -> bool:
-    """True when a data-proxy worker URL is configured (proxy mode)."""
-    return bool(_proxy_base_url())
+    """True when a data-proxy worker URL is configured (proxy mode).
+
+    Delegates to :func:`adapters.seven_eleven_tw.auth.proxy_available`
+    so doctor/resolver agree: true iff ``auth.get_proxy_url()`` is
+    non-empty.
+    """
+    return auth.proxy_available()
 
 
 def has_live_credentials() -> bool:
@@ -138,9 +139,11 @@ def get_access_token() -> str:
 def _require_live_credentials() -> None:
     if not has_live_credentials():
         raise SevenElevenAuthMissing(
-            "7-ELEVEN live API credentials not configured "
-            "(DUSKDEAL_711_MALL_KEY/MID/GID or member/refresh/access "
-            "token); there is no static catalog fallback"
+            "7-ELEVEN live API credentials not configured: set local "
+            "7-ELEVEN credentials (DUSKDEAL_711_MALL_KEY/MID/GID or "
+            "member/refresh/access token), or set "
+            "DUSKDEAL_711_PROXY_URL to your deployed worker origin "
+            "(proxy mode); there is no static catalog fallback"
         )
 
 
@@ -485,11 +488,12 @@ def search_stores(
 
 def _classified_auth_error(exc: BaseException) -> SevenElevenError:
     """Map an auth-layer error to the stock-level error taxonomy."""
+    text = auth._redact_token_params(str(exc))
     if isinstance(exc, auth.SevenElevenAuthMissing):
-        return SevenElevenAuthMissing(str(exc))
+        return SevenElevenAuthMissing(text)
     if isinstance(exc, auth.SevenElevenAuthExpired):
-        return SevenElevenAuthExpired(str(exc))
-    return SevenElevenError(str(exc))
+        return SevenElevenAuthExpired(text)
+    return SevenElevenError(text)
 
 
 def _validate_live_payload(payload) -> dict:
@@ -530,7 +534,7 @@ def _post_live(
     back to proxy.
 
     ``proxy``: same body/params POSTed to
-    ``{SEVEN_ELEVEN_PROXY_URL}/proxy/711/<endpoint>`` via
+    ``{auth.get_proxy_url()}/proxy/711/<endpoint>`` via
     :func:`adapters.proxy_client.proxy_post_json`; no client token
     is sent.  Proxy failures (including non-JSON) raise plain
     :class:`SevenElevenError` so the resolver does not fall through.
@@ -543,7 +547,7 @@ def _post_live(
         if not base:
             raise SevenElevenAuthMissing(
                 "7-ELEVEN data proxy not configured: set "
-                f"{PROXY_URL_ENV_VAR} to the private worker URL"
+                f"{auth._PROXY_URL_ENV_VAR} to your deployed worker origin"
             )
         endpoint = path.rsplit("/", 1)[-1]
         try:
@@ -556,7 +560,8 @@ def _post_live(
             )
         except AdapterError as exc:
             raise SevenElevenError(
-                f"7-ELEVEN stock query failed via proxy: {exc}"
+                f"7-ELEVEN stock query failed via proxy: "
+                f"{auth._redact_token_params(exc)}"
             ) from exc
         return _validate_live_payload(payload)
 
@@ -575,8 +580,11 @@ def _post_live(
                 timeout=timeout,
             )
         except requests.RequestException as exc:
+            # ``requests`` exception text embeds the full URL, including
+            # ``?token=<access token>`` — redact before surfacing.
             raise SevenElevenError(
-                f"7-ELEVEN stock query failed: {exc}"
+                f"7-ELEVEN stock query failed: "
+                f"{auth._redact_token_params(exc)}"
             ) from exc
 
     response = do_post(token)

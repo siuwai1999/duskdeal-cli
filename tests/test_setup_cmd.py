@@ -348,6 +348,30 @@ def test_setup_pxmart_login_delegates_to_run_login(monkeypatch):
     assert pxmart_setup.run_setup("import", Namespace(force=False)) is False
 
 
+def test_setup_pxmart_login_warns_711_only_args_ignored(monkeypatch, capsys):
+    from adapters.pxmart_tw import auth as pxmart_auth
+    from adapters.pxmart_tw import setup as pxmart_setup
+    from argparse import Namespace
+
+    calls = []
+
+    def fake_run_login(force=False, **kwargs):
+        calls.append({"force": force, **kwargs})
+        return 0
+
+    monkeypatch.setattr(pxmart_auth, "run_login", fake_run_login)
+
+    rc = pxmart_setup.run_setup(
+        "login",
+        Namespace(force=False, out=None, mobile="0912345678", mobile_country="886"),
+    )
+    assert rc == 0
+    assert calls == [{"force": False, "out": None}]
+    err = capsys.readouterr().err
+    assert "ignored for pxmart-tw" in err
+    assert "--mobile" in err
+
+
 def test_setup_pxmart_login_failure_code_propagates(monkeypatch):
     from adapters.pxmart_tw import auth as pxmart_auth
 

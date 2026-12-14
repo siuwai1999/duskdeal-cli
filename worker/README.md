@@ -200,8 +200,8 @@ curl -s -X POST $BASE/proxy/711/GetNearbyStoreList \
 ```
 
 Then point the CLI at this worker (self-hosting needs no code change;
-bundled per-chain defaults exist only for the maintainer's own
-deployment):
+there is no bundled per-chain proxy default — set the env vars to
+your deployed worker origin):
 
 ```bash
 export DUSKDEAL_711_PROXY_URL=https://<your-custom-domain>

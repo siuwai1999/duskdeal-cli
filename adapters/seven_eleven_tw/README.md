@@ -77,8 +77,11 @@ still shown; only the discounted price is `null`.
 Modes (resolver order, fallback only on missing/expired auth):
 **login**, then **proxy**. `has_login_credentials()` (in `stock.py`,
 delegating to `auth.has_login_credentials()`) and `proxy_available()`
-(in `stock.py`, from the configured proxy URL) report each mode's
-availability.
+(in `stock.py`, delegating to `auth.proxy_available()` /
+`auth.get_proxy_url()` — the single source of truth: env
+`DUSKDEAL_711_PROXY_URL`, then mall.env, then the empty
+`auth.SEVEN_ELEVEN_PROXY_URL` constant; no bundled default host)
+report each mode's availability.
 
 ### Login mode (local credentials, direct upstream)
 
@@ -137,7 +140,7 @@ login-mode ones; real environment wins):
 | `DUSKDEAL_711_REFRESH_TOKEN` | previously issued RefreshToken (renewed directly) |
 | `DUSKDEAL_711_ACCESS_TOKEN` | still-valid AccessToken JWT |
 | `DUSKDEAL_711_LOCAL_SP_KEY` | SharedPreferences decoding key (a bundled default exists) |
-| `DUSKDEAL_711_PROXY_URL` | data-proxy worker base URL (env wins; bundled default `https://duskdeal-token-broker.siuwai.workers.dev` otherwise — the host name is legacy; it now serves only the data proxy. `""` disables proxy mode) |
+| `DUSKDEAL_711_PROXY_URL` | data-proxy worker base URL (no bundled default — set it to your deployed worker origin to enable proxy mode; env wins, then mall.env, then the empty `SEVEN_ELEVEN_PROXY_URL` constant in `auth.py`. Unset/`""` disables proxy mode) |
 | `DUSKDEAL_PROXY_KEY` | shared worker caller key (`X-Duskdeal-Proxy-Key`), required when the worker sets `PROXY_KEY` |
 
 Also accepted as aliases: `UNIOPEN_MEMBER_TOKEN` (captured `mid_v`),
@@ -151,10 +154,12 @@ Proxy mode does not use it.
 
 ## Your own credentials (optional)
 
-With the bundled proxy worker you can skip setup entirely (proxy mode
-needs no local credentials). Set up your own credentials to use login
-mode instead — required if you disable the proxy
-(`DUSKDEAL_711_PROXY_URL=""`). Import MID/GID once — stable per account, stored in a
+With a configured proxy worker (set `DUSKDEAL_711_PROXY_URL` to your
+deployed worker origin; there is no bundled default) you can skip
+setup entirely (proxy mode needs no local credentials). Set up your
+own credentials to use login mode instead — required if you do not
+configure / disable the proxy (`DUSKDEAL_711_PROXY_URL=""` or unset).
+Import MID/GID once — stable per account, stored in a
 gitignored `mall.env` (`~/.config/duskdeal/mall.env`, or `./mall.env`
 if it exists; loaded automatically, chmod 600):
 

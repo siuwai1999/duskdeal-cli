@@ -11,7 +11,9 @@ from cli import doctor
 from cli.main import build_parser
 
 
-def test_doctor_checks(capsys):
+def test_doctor_checks(capsys, monkeypatch):
+    # No bundled 711 proxy default: opt in via the single-source env var.
+    monkeypatch.setenv("DUSKDEAL_711_PROXY_URL", "https://proxy.example.com")
     args = build_parser().parse_args(["doctor"])
     exit_code = args.func(args)
     data = json.loads(capsys.readouterr().out)
@@ -21,7 +23,7 @@ def test_doctor_checks(capsys):
     for expected in ("version", "python", "requests", "cryptography", "cache"):
         assert expected in names
     # The retired token-broker check is gone; credentials are reported
-    # per adapter instead (711's proxy default makes it ready offline).
+    # per adapter instead (the configured 711 proxy makes it ready offline).
     assert "broker" not in names
     assert "credentials:seven-eleven-tw" in names
     cred = next(c for c in data["checks"] if c["name"] == "credentials:seven-eleven-tw")

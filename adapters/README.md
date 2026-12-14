@@ -81,7 +81,8 @@ which sends the shared key from env `DUSKDEAL_PROXY_KEY` as
 401 names `DUSKDEAL_PROXY_KEY`). The worker holds the upstream
 credentials and returns upstream JSON unchanged; no client token is
 ever sent. Per-chain proxy URL env vars: `DUSKDEAL_711_PROXY_URL`
-(7-ELEVEN, bundled default, `""` disables) and
+(7-ELEVEN, no bundled default — set it to your deployed worker
+origin; unset/`""` disables) and
 `DUSKDEAL_PXMART_PROXY_URL` (PX Mart, no bundled default).
 
 Optional catalog contract (`catalog.py`), all fail-soft

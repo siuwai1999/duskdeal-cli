@@ -26,6 +26,7 @@ mistaken for success or an unsupported command.
 from __future__ import annotations
 
 import argparse
+import sys
 from typing import Any
 
 from adapters.pxmart_tw import auth
@@ -42,6 +43,16 @@ def run_setup(command: str, args: argparse.Namespace) -> Any:
     """
     if command != "login":
         return False
+    # ``--mobile``/``--mobile-country`` are 7-ELEVEN-only login args
+    # (shared parser surface); PX Mart login takes phone/password/OTP
+    # interactively inside ``auth.run_login`` and ignores them.  Warn
+    # explicitly instead of silently dropping them.
+    if getattr(args, "mobile", None) or getattr(args, "mobile_country", None):
+        print(
+            "warning: --mobile/--mobile-country are ignored for "
+            "pxmart-tw (7-ELEVEN-only login arguments)",
+            file=sys.stderr,
+        )
     return auth.run_login(
         force=getattr(args, "force", False),
         out=getattr(args, "out", None),

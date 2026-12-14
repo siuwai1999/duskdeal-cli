@@ -15,6 +15,7 @@ import json
 import urllib.parse
 
 import pytest
+import requests
 
 from adapters.base import AdapterError, AuthExpiredError, AuthMissingError, adapter_from_module
 from adapters.seven_eleven_tw import auth, stock
@@ -42,9 +43,9 @@ def clean_credentials(monkeypatch, tmp_path):
     for var in _ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.delenv("DUSKDEAL_CREDENTIALS_FILE", raising=False)
-    # Disable the bundled data-proxy worker for unit tests; proxy-mode
-    # tests opt in via DUSKDEAL_711_PROXY_URL.
-    monkeypatch.setattr(stock, "SEVEN_ELEVEN_PROXY_URL", "", raising=False)
+    # No bundled data-proxy default; patch the single source (auth
+    # constant) to empty for unit tests.  Proxy-mode tests opt in via
+    # DUSKDEAL_711_PROXY_URL.
     monkeypatch.setattr(auth, "SEVEN_ELEVEN_PROXY_URL", "", raising=False)
     # Isolate mall.env auto-loading from the developer's real files.
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -1090,14 +1091,42 @@ def test_mode_proxy_handler_posts_to_worker_without_token(monkeypatch):
 def test_mode_predicates_distinguish_login_and_proxy(monkeypatch):
     assert stock.has_login_credentials() is False
     assert stock.proxy_available() is False
+    # Single source of truth: stock delegates to auth.
+    assert auth.proxy_available() is False
+    assert auth.get_proxy_url() is None
     assert stock.has_live_credentials() is False
 
     _enable_proxy(monkeypatch)
     assert stock.proxy_available() is True
+    assert auth.proxy_available() is True
+    assert auth.get_proxy_url() == "https://proxy.example.com"
     assert stock.has_live_credentials() is True
 
     monkeypatch.setenv("DUSKDEAL_711_ACCESS_TOKEN", "captured-access")
     assert stock.has_login_credentials() is True
+
+
+def test_post_live_login_transport_error_redacts_access_token(monkeypatch):
+    """Regression: requests exception text embeds ``?token=<access>``;
+    it must never reach the user-visible SevenElevenError."""
+    monkeypatch.setenv("DUSKDEAL_711_ACCESS_TOKEN", "SECRET123")
+
+    class RaisingHTTP:
+        def post(self, url, **kwargs):
+            raise requests.ConnectionError(
+                f"HTTPSConnectionPool(host='lovefood.openpoint.com.tw'): "
+                f"Max retries exceeded with url: "
+                f"/LoveFood/api/Search/FrontendStoreItemStock/"
+                f"GetNearbyStoreList?token=SECRET123 (Caused by NewConnectionError)"
+            )
+
+    with pytest.raises(stock.SevenElevenError) as excinfo:
+        stock._post_live(
+            stock.NEARBY_STORE_LIST_PATH, {}, RaisingHTTP(), 20, mode="login"
+        )
+
+    assert "SECRET123" not in str(excinfo.value)
+    assert "token=***" in str(excinfo.value)
 
 
 def test_mode_resolver_falls_back_from_login_401_to_proxy(monkeypatch):

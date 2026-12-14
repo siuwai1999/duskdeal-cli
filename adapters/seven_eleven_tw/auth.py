@@ -47,6 +47,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -125,13 +126,26 @@ _ACCESS_TOKEN_ENV_VARS = (
 
 _LOCAL_SP_KEY_ENV_VARS = ("DUSKDEAL_711_LOCAL_SP_KEY",)
 
-# Private data-proxy worker base URL bundled with the CLI (the worker
-# formerly hosting the retired token broker; it now only forwards
-# whitelisted upstream JSON and never returns a token).  The
-# ``DUSKDEAL_711_PROXY_URL`` env var wins when set; setting it empty
-# disables the proxy.
-SEVEN_ELEVEN_PROXY_URL = "https://duskdeal-token-broker.siuwai.workers.dev"
+# Private data-proxy worker base URL.  No bundled default (PXMart-style):
+# the deployed worker is not exposed on the default ``workers.dev`` host
+# (``workers_dev=false``), so a bundled host would be dead after
+# deployment.  Single source of truth is :func:`get_proxy_url` below:
+# ``DUSKDEAL_711_PROXY_URL`` env, then mall.env, then this constant.
+SEVEN_ELEVEN_PROXY_URL = ""
 _PROXY_URL_ENV_VAR = "DUSKDEAL_711_PROXY_URL"
+
+_TOKEN_QUERY_VALUE_RE = re.compile(r"(token=)[^&\s\"']+", re.IGNORECASE)
+
+
+def _redact_token_params(text) -> str:
+    """Replace ``token=...`` query values in *text* with ``token=***``.
+
+    ``requests`` exception text embeds the full request URL, which for
+    LoveFood business calls carries ``?token=<access token>``; such text
+    must never reach user-visible errors.
+    """
+    return _TOKEN_QUERY_VALUE_RE.sub(r"\1***", str(text))
+
 
 # App SharedPreferences locations holding the encoded MID/GID
 # (from tw.net.pic.m.openpoint.storage.c5: a0()/n0() via na.tb.c).
@@ -358,10 +372,13 @@ def mid_gid_from_prefs(xml_texts: dict[str, str]) -> tuple[str, str]:
 
 
 def get_proxy_url() -> str | None:
-    """Data-proxy worker base URL: env wins, bundled default otherwise.
+    """Data-proxy worker base URL (single source of truth).
 
-    Setting ``DUSKDEAL_711_PROXY_URL`` to an empty string explicitly
-    disables the proxy (including the bundled default).
+    Precedence: ``DUSKDEAL_711_PROXY_URL`` env var, then the mall.env
+    setting (via :func:`_setting`), then the
+    :data:`SEVEN_ELEVEN_PROXY_URL` constant (empty by default — there
+    is no bundled default host).  Setting the env var to an empty
+    string explicitly disables the proxy.
     """
     if _PROXY_URL_ENV_VAR in os.environ:
         return os.environ[_PROXY_URL_ENV_VAR].strip().rstrip("/") or None
@@ -582,7 +599,7 @@ def _post_token(path: str, body: dict, http, timeout: float, label: str) -> dict
         )
     except requests.RequestException as exc:
         raise SevenElevenAuthError(
-            f"7-ELEVEN {label} request failed: {exc}"
+            f"7-ELEVEN {label} request failed: {_redact_token_params(exc)}"
         ) from exc
 
     try:
