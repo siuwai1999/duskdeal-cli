@@ -285,6 +285,30 @@ test("upstream fetch failure returns a generic 502 with no credential leak (pxma
 
 // ------------------------------------------------------------------- routes
 
+test("empty upstream body is retried once and then succeeds", async (t) => {
+  let calls = 0;
+  const mock = installMockFetch({
+    pxmart: () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response("", {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return jsonResponse({ code: 0, result: { store: [{ storeName: "全聯測試" }] } });
+    },
+  });
+  t.after(() => mock.restore());
+  const res = await worker.fetch(proxyRequest("/proxy/pxmart/store"), makeEnv());
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {
+    code: 0,
+    result: { store: [{ storeName: "全聯測試" }] },
+  });
+  assert.equal(calls, 2);
+});
+
 test("unknown routes return 404 (including 711 routes this worker does not own)", async (t) => {
   const mock = installMockFetch();
   t.after(() => mock.restore());

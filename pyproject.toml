@@ -12,7 +12,7 @@ dependencies = ["requests>=2.32"]
 [project.optional-dependencies]
 seven-eleven = ["cryptography>=42"]
 pxmart = ["cryptography>=42"]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "cryptography>=42"]
 
 [project.scripts]
 duskdeal = "cli.main:main"

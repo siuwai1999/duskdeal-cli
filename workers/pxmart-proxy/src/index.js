@@ -100,8 +100,7 @@ async function rateLimitResponse(request, env) {
 
 // Return the upstream status/body (and content type) unchanged, without
 // echoing anything credential-bearing into logs or error bodies.
-async function passthrough(upstream) {
-  const text = await upstream.text();
+function passthroughWithBody(upstream, text) {
   const headers = {};
   const contentType = upstream.headers?.get?.("Content-Type");
   if (contentType) headers["Content-Type"] = contentType;
@@ -124,19 +123,27 @@ async function handlePxmart(request, env) {
     return Response.json({ error: "proxy not configured" }, { status: 500 });
   }
   let upstream;
-  try {
-    upstream = await fetch(PXMART_STORE_URL, {
-      method: "GET",
-      headers: {
-        token: env.PXMART_TOKEN,
-        "User-Agent": PXMART_USER_AGENT,
-        Accept: "application/json",
-      },
-    });
-  } catch {
-    return upstreamFailed();
+  let text = "";
+  // The upstream intermittently returns an empty body with 200; retry
+  // once before passing that empty body through (the CLI would fail
+  // JSON parsing on it as a hard error).
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      upstream = await fetch(PXMART_STORE_URL, {
+        method: "GET",
+        headers: {
+          token: env.PXMART_TOKEN,
+          "User-Agent": PXMART_USER_AGENT,
+          Accept: "application/json",
+        },
+      });
+    } catch {
+      return upstreamFailed();
+    }
+    text = await upstream.text();
+    if (text.trim() !== "") break;
   }
-  return passthrough(upstream);
+  return passthroughWithBody(upstream, text);
 }
 
 export default {
