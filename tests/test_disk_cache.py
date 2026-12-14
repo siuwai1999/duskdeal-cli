@@ -297,17 +297,25 @@ def test_geocode_result_disk_cached():
 
 
 # ---------------------------------------------------------------------------
-# Broker access token (disk-cached until expiry, chmod 600)
+# Exchange access token (disk-cached until expiry, chmod 600; the
+# token broker is retired and must never be called)
 # ---------------------------------------------------------------------------
 
 
-class FakeBrokerSession:
+class FakeExchangeSession:
+    """Serves only the LoveFood exchange endpoint; records every URL."""
+
     def __init__(self):
         self.calls = 0
+        self.urls = []
 
     def post(self, url, json=None, headers=None, timeout=None):
         self.calls += 1
-        token = f"broker-access-{self.calls}"
+        self.urls.append(url)
+        assert url.endswith("auth/exchange"), f"unexpected POST {url}"
+        assert (json or {}).get("UniopenMemberToken")
+        token = f"access-{self.calls}"
+        refresh = f"refresh-{self.calls}"
 
         class Resp:
             ok = True
@@ -315,14 +323,24 @@ class FakeBrokerSession:
 
             def json(self):
                 return {
-                    "access_token": token,
-                    "expires_at": int(time.time()) + 600,
+                    "isSuccess": True,
+                    "message": "success",
+                    "element": {
+                        "AccessToken": token,
+                        "RefreshToken": refresh,
+                    },
                 }
 
         return Resp()
 
 
-def test_broker_token_disk_cached_across_processes(monkeypatch, tmp_path):
+def _set_local_mall_credentials(monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_711_MALL_KEY", "test-mall-key")
+    monkeypatch.setenv("DUSKDEAL_711_MID", "member-1")
+    monkeypatch.setenv("DUSKDEAL_711_GID", "group-1")
+
+
+def test_exchange_token_disk_cached_across_processes(monkeypatch, tmp_path):
     from adapters.seven_eleven_tw import auth
 
     # Isolate ./mall.env auto-loading (repo root has one) like the
@@ -335,16 +353,22 @@ def test_broker_token_disk_cached_across_processes(monkeypatch, tmp_path):
         "DUSKDEAL_711_ACCESS_TOKEN", "MALL_KEY", "MID", "GID",
     ):
         monkeypatch.delenv(var, raising=False)
+    _set_local_mall_credentials(monkeypatch)
+    # A stale broker URL must be ignored: local exchange is the only path.
     monkeypatch.setenv("DUSKDEAL_711_TOKEN_URL", "https://broker.example.com")
-    first = FakeBrokerSession()
+    first = FakeExchangeSession()
     token = auth.get_access_token(first)
+    assert token == "access-1"
     assert first.calls == 1
+    assert all("broker.example.com" not in url for url in first.urls)
 
-    # Simulate a new process: only the in-process cache is cleared.
+    # Simulate a new process: only the in-process cache is cleared.  The
+    # disk-cached token (keyed by the local credential source) is reused
+    # with no new exchange request.
     auth._CACHE.update(
         access_token=None, refresh_token=None, expires_at=0.0, member_key=None
     )
-    second = FakeBrokerSession()
+    second = FakeExchangeSession()
     assert auth.get_access_token(second) == token
     assert second.calls == 0
 
@@ -352,12 +376,13 @@ def test_broker_token_disk_cached_across_processes(monkeypatch, tmp_path):
         p for p in cache.cache_dir().glob("*.json")
         if stat.S_IMODE(os.stat(p).st_mode) == 0o600
     ]
-    assert token_files, "broker token must be persisted with 600 permissions"
+    assert token_files, "access token must be persisted with 600 permissions"
 
 
-def test_concurrent_broker_token_fetch_is_deduplicated(monkeypatch, tmp_path):
+def test_concurrent_exchange_token_fetch_is_deduplicated(monkeypatch, tmp_path):
     """Cold-cache parallel search spawns concurrent token fetches; the
-    broker must see exactly one request (double-checked locking)."""
+    exchange endpoint must see exactly one request (double-checked
+    locking)."""
     import threading
 
     from adapters.seven_eleven_tw import auth
@@ -370,10 +395,11 @@ def test_concurrent_broker_token_fetch_is_deduplicated(monkeypatch, tmp_path):
         "DUSKDEAL_711_ACCESS_TOKEN", "MALL_KEY", "MID", "GID",
     ):
         monkeypatch.delenv(var, raising=False)
+    _set_local_mall_credentials(monkeypatch)
     monkeypatch.setenv("DUSKDEAL_711_TOKEN_URL", "https://broker.example.com")
     auth.invalidate_cached_token()
 
-    class SlowBrokerSession:
+    class SlowExchangeSession:
         def __init__(self):
             self.calls = 0
             self.active = 0
@@ -381,6 +407,8 @@ def test_concurrent_broker_token_fetch_is_deduplicated(monkeypatch, tmp_path):
             self._lock = threading.Lock()
 
         def post(self, url, json=None, headers=None, timeout=None):
+            assert url.endswith("auth/exchange"), f"unexpected POST {url}"
+            assert (json or {}).get("UniopenMemberToken")
             with self._lock:
                 self.calls += 1
                 self.active += 1
@@ -396,13 +424,17 @@ def test_concurrent_broker_token_fetch_is_deduplicated(monkeypatch, tmp_path):
 
                 def json(self):
                     return {
-                        "access_token": f"broker-access-{n}",
-                        "expires_at": int(time.time()) + 600,
+                        "isSuccess": True,
+                        "message": "success",
+                        "element": {
+                            "AccessToken": f"access-{n}",
+                            "RefreshToken": f"refresh-{n}",
+                        },
                     }
 
             return Resp()
 
-    session = SlowBrokerSession()
+    session = SlowExchangeSession()
     results: list[str] = []
     errors: list[BaseException] = []
 
@@ -419,9 +451,9 @@ def test_concurrent_broker_token_fetch_is_deduplicated(monkeypatch, tmp_path):
         t.join(timeout=10)
 
     assert errors == []
-    assert session.calls == 1, f"broker fetched {session.calls} times"
+    assert session.calls == 1, f"exchange fetched {session.calls} times"
     assert session.max_active == 1
-    assert set(results) == {"broker-access-1"}
+    assert set(results) == {"access-1"}
 
 
 def test_exchange_retries_generated_token_after_already_used(monkeypatch, tmp_path):
