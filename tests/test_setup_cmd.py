@@ -297,3 +297,155 @@ def test_setup_login_end_to_end(monkeypatch, tmp_path, capsys):
     result = json.loads(capsys.readouterr().out)
     assert result["action"] == "login"
     assert result["mid_length"] == len(TEST_MID)
+
+
+# -- chain-dispatching setup (Task 7) --------------------------------------
+# Bare ``setup import/login/show`` (no --chain) must keep the exact 711
+# behaviour above; --chain only reroutes to an adapter's setup hook.
+
+
+def test_setup_explicit_default_chain_show_like_bare(monkeypatch, capsys):
+    monkeypatch.setenv("DUSKDEAL_711_MALL_KEY", TEST_KEY)
+    monkeypatch.setenv("DUSKDEAL_711_MID", TEST_MID)
+    monkeypatch.setenv("DUSKDEAL_711_GID", TEST_GID)
+
+    assert main(["setup", "--chain", "seven-eleven-tw", "show"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["credentials"]["mid"] == {
+        "configured": True,
+        "source": "environment",
+        "length": len(TEST_MID),
+    }
+    assert result["credentials"]["live_ready"] is True
+
+
+def test_setup_pxmart_login_delegates_to_run_login(monkeypatch):
+    from adapters.pxmart_tw import auth as pxmart_auth
+    from adapters.pxmart_tw import setup as pxmart_setup
+
+    calls = []
+
+    def fake_run_login(force=False, **kwargs):
+        calls.append({"force": force, **kwargs})
+        return 0
+
+    monkeypatch.setattr(pxmart_auth, "run_login", fake_run_login)
+
+    assert main(["setup", "--chain", "pxmart-tw", "login", "--force"]) == 0
+    assert calls == [{"force": True, "out": None}]
+
+    calls.clear()
+    assert main(["setup", "--chain", "pxmart-tw", "login"]) == 0
+    assert calls == [{"force": False, "out": None}]
+
+    # The hook itself: login delegates, anything else is not handled.
+    from argparse import Namespace
+
+    calls.clear()
+    assert pxmart_setup.run_setup("login", Namespace(force=True, out=None)) == 0
+    assert calls == [{"force": True, "out": None}]
+    assert pxmart_setup.run_setup("show", Namespace(force=False)) is False
+    assert pxmart_setup.run_setup("import", Namespace(force=False)) is False
+
+
+def test_setup_pxmart_login_failure_code_propagates(monkeypatch):
+    from adapters.pxmart_tw import auth as pxmart_auth
+
+    monkeypatch.setattr(pxmart_auth, "run_login", lambda force=False, **kw: 2)
+
+    # A failed PX Mart login must surface as failure, never fall back
+    # to the 711 interactive login.
+    assert main(["setup", "--chain", "pxmart-tw", "login"]) == 2
+
+
+def test_setup_unknown_chain_errors(monkeypatch, capsys):
+    assert main(["setup", "--chain", "no-such-chain", "login"]) == 2
+    err = json.loads(capsys.readouterr().err)
+    assert err["error"]["code"] == "unknown_chain"
+
+
+def test_setup_chain_without_setup_hook_errors(capsys):
+    # family-mart-tw is a known chain but provides no setup module.
+    assert main(["setup", "--chain", "family-mart-tw", "login"]) == 2
+    err = json.loads(capsys.readouterr().err)
+    assert err["error"]["code"] == "unsupported_chain"
+
+
+def test_setup_pxmart_unsupported_command_errors(monkeypatch, capsys):
+    from adapters.pxmart_tw import auth as pxmart_auth
+
+    monkeypatch.setattr(
+        pxmart_auth,
+        "run_login",
+        lambda force=False, **kw: pytest.fail("run_login must not be called"),
+    )
+    assert main(["setup", "--chain", "pxmart-tw", "show"]) == 2
+    err = json.loads(capsys.readouterr().err)
+    assert err["error"]["code"] == "unsupported_command"
+
+
+def test_setup_unknown_command_errors():
+    with pytest.raises(SystemExit) as excinfo:
+        main(["setup", "--chain", "pxmart-tw", "frobnicate"])
+    assert excinfo.value.code != 0
+
+
+def test_pxmart_run_login_success_and_failure(monkeypatch, capsys):
+    from adapters.pxmart_tw import auth as pxmart_auth
+
+    seen = {}
+
+    def fake_login_interactive(**kwargs):
+        seen.update(kwargs)
+        return {
+            "out": "/tmp/pxmart.env",
+            "token_length": 42,
+            "log": "/tmp/pxmart-login.log",
+        }
+
+    monkeypatch.setattr(pxmart_auth, "login_interactive", fake_login_interactive)
+    assert pxmart_auth.run_login(force=True) == 0
+    assert seen["force"] is True
+    out = capsys.readouterr().out
+    assert "length 42" in out
+
+    def failing_login_interactive(**kwargs):
+        raise pxmart_auth.PxMartAuthError("boom")
+
+    monkeypatch.setattr(pxmart_auth, "login_interactive", failing_login_interactive)
+    assert pxmart_auth.run_login() == 2
+    assert "boom" in capsys.readouterr().err
+
+
+def test_pxmart_auth_main_entry_point_preserved(monkeypatch, capsys, tmp_path):
+    from adapters.pxmart_tw import auth as pxmart_auth
+
+    seen = {}
+
+    def fake_login_interactive(**kwargs):
+        seen.update(kwargs)
+        return {
+            "out": str(tmp_path / "pxmart.env"),
+            "token_length": 7,
+            "log": str(tmp_path / "login.log"),
+        }
+
+    monkeypatch.setattr(pxmart_auth, "login_interactive", fake_login_interactive)
+    log_file = str(tmp_path / "login.log")
+    rc = pxmart_auth.main(
+        [
+            "login",
+            "--force",
+            "--out",
+            str(tmp_path / "pxmart.env"),
+            "--log-file",
+            log_file,
+            "--device-id",
+            "dev-1",
+        ]
+    )
+    assert rc == 0
+    assert seen["force"] is True
+    assert seen["out_path"] == str(tmp_path / "pxmart.env")
+    assert seen["log_path"] == log_file
+    assert seen["device_id"] == "dev-1"

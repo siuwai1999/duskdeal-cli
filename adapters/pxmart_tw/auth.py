@@ -577,6 +577,55 @@ def _login_interactive_inner(
     return {"token_length": len(token), "out": str(out), "device_id": device_id}
 
 
+def run_login(
+    force: bool = False,
+    *,
+    out=None,
+    log_file=None,
+    device_id: str | None = None,
+    device_model: str = _DEVICE_MODEL,
+    push_token: str | None = None,
+    session=None,
+    prompt=input,
+    password_prompt=getpass.getpass,
+) -> int:
+    """Run the interactive login once; return a process exit code.
+
+    This is the shared implementation behind both entry points: the
+    ``python -m adapters.pxmart_tw.auth login`` module CLI (see
+    :func:`main`, whose flags are unchanged) and the
+    ``duskdeal setup --chain pxmart-tw login`` dispatcher (which
+    delegates here via ``adapters.pxmart_tw.setup``).  Returns 0 on
+    success (token saved) and 2 on failure, mirroring the module
+    CLI's historical exit codes; the failure detail and login-log
+    location go to stderr, exactly as ``main`` printed them before.
+    """
+    log_path = default_login_log_file(log_file)
+    try:
+        result = login_interactive(
+            session=session,
+            prompt=prompt,
+            password_prompt=password_prompt,
+            out_path=out,
+            force=force,
+            log_path=log_file,
+            device_id=device_id,
+            device_model=device_model,
+            push_token=push_token,
+        )
+    except PxMartAuthError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        print(f"Login log: {log_path}", file=sys.stderr)
+        return 2
+    print(
+        f"PX Mart token saved to {result['out']} "
+        f"(length {result['token_length']}); nearby/store/search "
+        "will pick it up automatically."
+    )
+    print(f"Login log: {result['log']}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="pxmart-auth",
@@ -620,27 +669,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "login":
-        log_path = default_login_log_file(args.log_file)
-        try:
-            result = login_interactive(
-                out_path=args.out,
-                force=args.force,
-                log_path=args.log_file,
-                device_id=args.device_id,
-                device_model=args.device_model,
-                push_token=args.push_token,
-            )
-        except PxMartAuthError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            print(f"Login log: {log_path}", file=sys.stderr)
-            return 2
-        print(
-            f"PX Mart token saved to {result['out']} "
-            f"(length {result['token_length']}); nearby/store/search "
-            "will pick it up automatically."
+        return run_login(
+            force=args.force,
+            out=args.out,
+            log_file=args.log_file,
+            device_id=args.device_id,
+            device_model=args.device_model,
+            push_token=args.push_token,
         )
-        print(f"Login log: {result['log']}")
-        return 0
     return 2
 
 

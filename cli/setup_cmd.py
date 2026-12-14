@@ -13,12 +13,22 @@ Users never need to decompile the OPENPOINT app themselves:
 ``setup import`` writes a gitignored ``mall.env`` (default:
 ``~/.config/duskdeal/mall.env``, or ``./mall.env`` if that already
 exists) which the auth layer loads automatically thereafter.
+
+The command is chain-dispatching: ``--chain`` defaults to
+``seven-eleven-tw``, whose historical ``import``/``login``/``show``
+behaviour above is preserved exactly.  Another chain is routed to
+its optional ``adapters/<chain>/setup.py`` hook
+(``run_setup(command, args)``); chains without such a hook, or
+commands the hook does not handle, are an error — they never fall
+back to the 7-ELEVEN flow.
 """
 
 from __future__ import annotations
 
 import argparse
 import getpass
+import importlib
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -31,10 +41,17 @@ import requests
 from adapters.seven_eleven_tw import auth
 from output.json import emit, emit_error
 
+DEFAULT_CHAIN = "seven-eleven-tw"
+
 
 def register(subparsers: argparse._SubParsersAction) -> None:
     parser = subparsers.add_parser(
         "setup", help="one-time credential import and status (no decompilation needed)"
+    )
+    parser.add_argument(
+        "--chain",
+        default=DEFAULT_CHAIN,
+        help="chain to set up credentials for (default: %(default)s)",
     )
     sub = parser.add_subparsers(dest="setup_command", required=True)
 
@@ -67,7 +84,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     import_parser.add_argument(
         "--force", action="store_true", help="overwrite an existing mall.env"
     )
-    import_parser.set_defaults(func=run_import)
+    import_parser.set_defaults(func=run)
 
     login_parser = sub.add_parser(
         "login",
@@ -84,12 +101,119 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     login_parser.add_argument(
         "--force", action="store_true", help="overwrite an existing mall.env"
     )
-    login_parser.set_defaults(func=run_login)
+    login_parser.set_defaults(func=run)
 
     show_parser = sub.add_parser(
         "show", help="show which credential sources are configured (lengths only)"
     )
-    show_parser.set_defaults(func=run_show)
+    show_parser.set_defaults(func=run)
+
+
+def _setup_module(package: str):
+    """Import ``<package>.setup`` or return None when it does not exist."""
+    name = f"{package}.setup"
+    try:
+        spec = importlib.util.find_spec(name)
+    except (ImportError, AttributeError, ValueError):
+        return None
+    if spec is None:
+        return None
+    return importlib.import_module(name)
+
+
+def _hook_exit_code(module, command: str, args: argparse.Namespace) -> int | None:
+    """Run a chain setup hook; None means "not handled".
+
+    Hook contract: ``run_setup(command, args)`` returns ``False``
+    when it does not handle the command.  Otherwise it may return
+    ``True`` (handled, success) or a process exit code directly —
+    PX Mart forwards ``auth.run_login``'s code so a failed login is
+    not mistaken for success.  ``True`` must be checked before the
+    ``int`` branch because ``bool`` subclasses ``int``.
+    """
+    hook = getattr(module, "run_setup", None) if module is not None else None
+    if not callable(hook):
+        return None
+    result = hook(command, args)
+    if result is False or result is None:
+        return None
+    if result is True:
+        return 0
+    if isinstance(result, int):
+        return result
+    return 0
+
+
+def _package_for_chain(chain: str) -> str:
+    """Adapter package (``adapters.<name>``) hosting ``chain``."""
+    from adapters import registry
+
+    try:
+        adapter = registry.get(chain)
+    except KeyError:
+        return f"adapters.{chain.replace('-', '_')}"
+    package = getattr(getattr(adapter, "stock", None), "__package__", None)
+    if package:
+        return package
+    return f"adapters.{chain.replace('-', '_')}"
+
+
+def run(args: argparse.Namespace) -> int:
+    """``setup`` dispatcher: route by ``--chain`` to the chain's hook.
+
+    The default chain (7-ELEVEN TW) is checked for a setup hook
+    first; with none (or one returning ``False``) the historical
+    ``import``/``login``/``show`` implementations below run
+    unchanged, so bare ``duskdeal setup ...`` keeps its exact
+    previous behaviour including ``mall.env`` writes.  Any other
+    chain *must* provide a hook that handles the command: unknown
+    chains, chains without a setup module, and unhandled commands
+    are errors (exit 2), never a silent fall-back to 7-ELEVEN.
+    """
+    chain = getattr(args, "chain", None) or DEFAULT_CHAIN
+    command = getattr(args, "setup_command", None)
+
+    if chain == DEFAULT_CHAIN:
+        handled = _hook_exit_code(
+            _setup_module("adapters.seven_eleven_tw"), command, args
+        )
+        if handled is not None:
+            return handled
+        if command == "import":
+            return run_import(args)
+        if command == "login":
+            return run_login(args)
+        if command == "show":
+            return run_show(args)
+        emit_error(
+            "unsupported_command", f"unknown setup command {command!r}"
+        )
+        return 2
+
+    from adapters import registry
+
+    known = registry.chain_ids()
+    if chain not in known:
+        emit_error(
+            "unknown_chain",
+            f"unknown chain {chain!r}; known chains: {', '.join(known)}",
+        )
+        return 2
+    module = _setup_module(_package_for_chain(chain))
+    if module is None or not callable(getattr(module, "run_setup", None)):
+        emit_error(
+            "unsupported_chain",
+            f"chain {chain!r} does not provide a setup command",
+        )
+        return 2
+    handled = _hook_exit_code(module, command, args)
+    if handled is None:
+        emit_error(
+            "unsupported_command",
+            f"chain {chain!r} does not support setup command {command!r}",
+        )
+        return 2
+    return handled
 
 
 def _default_out_path() -> Path:
