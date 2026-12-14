@@ -16,6 +16,7 @@ import urllib.parse
 
 import pytest
 
+from adapters.base import AdapterError, AuthExpiredError, AuthMissingError, adapter_from_module
 from adapters.seven_eleven_tw import auth, stock
 
 _ENV_VARS = [
@@ -26,6 +27,8 @@ _ENV_VARS = [
     "DUSKDEAL_711_REFRESH_TOKEN",
     "DUSKDEAL_711_ACCESS_TOKEN",
     "DUSKDEAL_711_TOKEN_URL",
+    "DUSKDEAL_711_PROXY_URL",
+    "DUSKDEAL_PROXY_KEY",
     "SEVEN_ELEVEN_ACCESS_TOKEN",
     "SEVEN_ELEVEN_REFRESH_TOKEN",
     "UNIOPEN_MEMBER_TOKEN",
@@ -39,8 +42,10 @@ def clean_credentials(monkeypatch, tmp_path):
     for var in _ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.delenv("DUSKDEAL_CREDENTIALS_FILE", raising=False)
-    # Explicitly disable the bundled token broker for unit tests.
-    monkeypatch.setenv("DUSKDEAL_711_TOKEN_URL", "")
+    # Disable the bundled data-proxy worker for unit tests; proxy-mode
+    # tests opt in via DUSKDEAL_711_PROXY_URL.
+    monkeypatch.setattr(stock, "SEVEN_ELEVEN_PROXY_URL", "", raising=False)
+    monkeypatch.setattr(auth, "SEVEN_ELEVEN_PROXY_URL", "", raising=False)
     # Isolate mall.env auto-loading from the developer's real files.
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
@@ -81,6 +86,7 @@ class FakeHTTP:
         nearby_payload=None,
         detail_payload=None,
         detail_statuses=None,
+        nearby_statuses=None,
         refresh_statuses=None,
     ):
         self.posts = []  # (url, kwargs)
@@ -92,6 +98,7 @@ class FakeHTTP:
         self._nearby_payload = nearby_payload
         self._detail_payload = detail_payload
         self._detail_statuses = list(detail_statuses or [])
+        self._nearby_statuses = list(nearby_statuses or [])
         self._refresh_statuses = list(refresh_statuses or [])
 
     def post(self, url, params=None, json=None, data=None, headers=None, timeout=None):
@@ -145,6 +152,8 @@ class FakeHTTP:
                 }
             )
         if "GetNearbyStoreList" in url:
+            if self._nearby_statuses:
+                return FakeResponse({}, status_code=self._nearby_statuses.pop(0))
             return FakeResponse(self._nearby_payload)
         if "GetStoreDetail" in url:
             if self._detail_statuses:
@@ -215,7 +224,9 @@ def test_no_credentials_by_default():
     assert auth.get_credentials() is None
     assert auth.get_env_member_token() is None
     assert stock.has_live_credentials() is False
-    with pytest.raises(auth.SevenElevenAuthError):
+    assert stock.has_login_credentials() is False
+    assert stock.proxy_available() is False
+    with pytest.raises(AuthMissingError):
         auth.get_access_token(FakeHTTP())
 
 
@@ -341,32 +352,25 @@ def test_env_access_token_expired_jwt_rejected(monkeypatch):
         auth.get_access_token(FakeHTTP())
 
 
-def test_broker_token_used_without_local_credentials(monkeypatch):
+def test_no_local_credentials_raises_auth_missing_without_broker_request(monkeypatch):
+    """The token broker is retired: a stale DUSKDEAL_711_TOKEN_URL alone
+    must not produce a worker token request; get_access_token raises
+    AuthMissingError instead."""
     monkeypatch.setenv("DUSKDEAL_711_TOKEN_URL", "https://broker.example.com")
     http = FakeHTTP(nearby_payload=NEARBY_PAYLOAD)
 
-    assert stock.has_live_credentials() is True
-    stores = stock.nearby_stock(25.033, 121.565, session=http)
+    assert stock.has_login_credentials() is False
+    with pytest.raises(AuthMissingError):
+        auth.get_access_token(http)
+    with pytest.raises(AuthMissingError):
+        stock.nearby_stock(25.033, 121.565, session=http)
 
-    assert http.broker_count == 1
-    assert http.exchange_count == 0
-    assert stores[0]["stock_source"] == "live"
-    assert http.posts_to("GetNearbyStoreList")[0]["headers"]["Authorization"] == (
-        "Bearer broker-access-1"
-    )
+    assert http.broker_count == 0
+    assert http.posts == []
     http.assert_no_cf_worker()
 
 
-def test_broker_failure_is_wrapped(monkeypatch):
-    monkeypatch.setenv("DUSKDEAL_711_TOKEN_URL", "https://broker.example.com")
-    http = FakeHTTP()
-    http.broker_status = 502
-
-    with pytest.raises(auth.SevenElevenAuthError, match="token broker"):
-        auth.get_access_token(http)
-
-
-def test_local_credentials_take_precedence_over_broker(monkeypatch):
+def test_local_credentials_used_even_when_token_url_set(monkeypatch):
     set_credentials(monkeypatch)
     monkeypatch.setenv("DUSKDEAL_711_TOKEN_URL", "https://broker.example.com")
     http = FakeHTTP(detail_payload=DETAIL_PAYLOAD)
@@ -1018,6 +1022,126 @@ def test_store_stock_nonexistent_store_returns_none(monkeypatch):
     monkeypatch.setattr(stock, "_store_exists", lambda *a, **kw: None)
     with pytest.raises(stock.SevenElevenError):
         stock._store_stock_live("999999", 25.033, 121.565, http=object(), timeout=20)
+
+
+def _enable_proxy(monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_711_PROXY_URL", "https://proxy.example.com")
+
+
+def _fake_proxy(monkeypatch, calls, payload=None, error=None):
+    def fake(url, body, params=None, timeout=20, session=None):
+        calls.append(
+            {"url": url, "body": body, "params": params,
+             "timeout": timeout, "session": session}
+        )
+        if error is not None:
+            raise error
+        return NEARBY_PAYLOAD if payload is None else payload
+
+    monkeypatch.setattr(stock, "proxy_post_json", fake)
+
+
+def test_mode_login_handler_posts_directly_to_lovefood(monkeypatch):
+    set_credentials(monkeypatch)
+    http = FakeHTTP(nearby_payload=NEARBY_PAYLOAD)
+
+    handler = stock.MODE_HANDLERS["login"]["nearby"]
+    stores = handler(25.033, 121.565, session=http, enrich=False)
+
+    assert stores[0]["store_id"] == "254878"
+    assert stores[0]["stock_source"] == "live"
+    live_posts = http.posts_to("GetNearbyStoreList")
+    assert live_posts and live_posts[0]["headers"]["Authorization"] == "Bearer access-1"
+    assert live_posts[0]["params"] == {"token": "access-1"}
+    assert all("proxy.example.com" not in url for url in http.urls)
+
+
+def test_mode_proxy_handler_posts_to_worker_without_token(monkeypatch):
+    _enable_proxy(monkeypatch)
+    calls: list[dict] = []
+    _fake_proxy(monkeypatch, calls)
+    http = FakeHTTP()  # witness session: must stay untouched
+
+    assert stock.has_login_credentials() is False
+    assert stock.proxy_available() is True
+    handler = stock.MODE_HANDLERS["proxy"]["nearby"]
+    stores = handler(25.033, 121.565, session=http, enrich=False)
+
+    assert stores[0]["store_id"] == "254878"
+    assert len(calls) == 1
+    assert calls[0]["url"] == (
+        "https://proxy.example.com/proxy/711/GetNearbyStoreList"
+    )
+    assert calls[0]["body"] == {
+        "CurrentLocation": {"Latitude": 25.033, "Longitude": 121.565},
+        "SearchLocation": {"Latitude": 25.033, "Longitude": 121.565},
+    }
+    assert calls[0]["params"] is None
+    assert calls[0]["session"] is http
+    assert "Authorization" not in str(calls)
+    assert "token" not in str(calls[0]["params"])
+    assert http.posts == []
+
+
+def test_mode_predicates_distinguish_login_and_proxy(monkeypatch):
+    assert stock.has_login_credentials() is False
+    assert stock.proxy_available() is False
+    assert stock.has_live_credentials() is False
+
+    _enable_proxy(monkeypatch)
+    assert stock.proxy_available() is True
+    assert stock.has_live_credentials() is True
+
+    monkeypatch.setenv("DUSKDEAL_711_ACCESS_TOKEN", "captured-access")
+    assert stock.has_login_credentials() is True
+
+
+def test_mode_resolver_falls_back_from_login_401_to_proxy(monkeypatch):
+    set_credentials(monkeypatch)
+    _enable_proxy(monkeypatch)
+    http = FakeHTTP(nearby_payload=NEARBY_PAYLOAD, nearby_statuses=[401, 401])
+    monkeypatch.setattr(stock, "http_client", lambda session=None: http)
+    calls: list[dict] = []
+    _fake_proxy(monkeypatch, calls)
+
+    adapter = adapter_from_module(stock)
+    stores, _warnings = adapter.nearby(25.033, 121.565, enrich=False)
+
+    assert stores[0]["store_id"] == "254878"
+    assert http.exchange_count == 1
+    assert http.refresh_count == 1
+    assert len(http.posts_to("GetNearbyStoreList")) == 2  # 401 + retry 401
+    assert len(calls) == 1
+    assert calls[0]["url"] == (
+        "https://proxy.example.com/proxy/711/GetNearbyStoreList"
+    )
+
+
+def test_mode_login_401_persistent_raises_auth_expired(monkeypatch):
+    set_credentials(monkeypatch)
+    http = FakeHTTP(nearby_payload=NEARBY_PAYLOAD, nearby_statuses=[401, 401])
+
+    with pytest.raises(AuthExpiredError):
+        stock.nearby_stock(25.033, 121.565, session=http, enrich=False)
+
+
+def test_mode_proxy_non_json_raises_plain_error_without_fallback(monkeypatch):
+    _enable_proxy(monkeypatch)
+    http = FakeHTTP()
+    monkeypatch.setattr(stock, "http_client", lambda session=None: http)
+    calls: list[dict] = []
+    _fake_proxy(
+        monkeypatch,
+        calls,
+        error=AdapterError("proxy request failed: non-JSON response: boom"),
+    )
+
+    adapter = adapter_from_module(stock)
+    with pytest.raises(stock.SevenElevenError) as excinfo:
+        adapter.nearby(25.033, 121.565, enrich=False)
+
+    assert not isinstance(excinfo.value, (AuthMissingError, AuthExpiredError))
+    assert len(calls) == 1
 
 
 def test_distance_m_rounded_to_one_decimal():

@@ -31,15 +31,14 @@ requires the encrypted member token above, not OPENPOINT credentials.
 As further sources, a previously issued RefreshToken can be supplied
 via ``DUSKDEAL_711_REFRESH_TOKEN`` and renewed directly, a still
 valid AccessToken via ``DUSKDEAL_711_ACCESS_TOKEN`` (both e.g. copied
-from your own app traffic; access tokens are short-lived JWTs), or a
-token broker URL via ``DUSKDEAL_711_TOKEN_URL`` (a maintainer-hosted
-worker deployment, see ``worker/`` — the broker holds the mall
-credentials and RefreshToken server-side and hands out short-lived
-access tokens, so end users need no credentials at all). A broker URL
-bundled with the CLI (``_DEFAULT_TOKEN_BROKER_URL``) is used only when
-no local credential source is configured.
-When no source is configured, :func:`has_live_credentials` returns
-``False`` and callers fall back to the static store catalog.
+from your own app traffic; access tokens are short-lived JWTs).
+These local sources are the chain's ``login`` mode; the retired
+token broker is gone — without local credentials, callers use the
+worker data proxy instead (see
+:mod:`adapters.seven_eleven_tw.stock`), which never returns a token
+to the client.
+When no local source is configured, :func:`has_login_credentials`
+returns ``False``.
 """
 
 from __future__ import annotations
@@ -58,6 +57,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from adapters import cache as disk_cache
+from adapters.base import AuthExpiredError, AuthMissingError
 from adapters.http_client import http_client
 
 UPSTREAM_ORIGIN = "https://lovefood.openpoint.com.tw"
@@ -78,13 +78,13 @@ _CACHE: dict = {
 
 # Access tokens are also persisted on disk (mode 0600, keyed by a hash
 # of the token source) so a fresh CLI process can reuse a still-valid
-# token instead of paying a broker/exchange round trip every run.
+# token instead of paying an exchange round trip every run.
 _TOKEN_DISK_NAMESPACE = "seven-access-token"
 _TOKEN_DISK_KEY = "access-token"
 
 # Serializes token acquisition across threads.  Parallel callers
 # (e.g. search running the directory lookup and the nearby summary
-# concurrently) must not each fire a broker/exchange request on a
+# concurrently) must not each fire an exchange request on a
 # cold cache: the first thread fetches under the lock, the rest
 # re-check the cache inside the lock and reuse its result
 # (double-checked locking).  RLock because the locked acquisition
@@ -127,9 +127,13 @@ _LOCAL_SP_KEY_ENV_VARS = ("DUSKDEAL_711_LOCAL_SP_KEY",)
 
 _TOKEN_BROKER_ENV_VARS = ("DUSKDEAL_711_TOKEN_URL",)
 
-# Default token-broker URL bundled with the CLI, filled in by the
-# maintainer after deploying worker/ (leave empty to disable).
-_DEFAULT_TOKEN_BROKER_URL = "https://duskdeal-token-broker.siuwai.workers.dev"
+# Private data-proxy worker base URL bundled with the CLI (the worker
+# formerly hosting the retired token broker; it now only forwards
+# whitelisted upstream JSON and never returns a token).  The
+# ``DUSKDEAL_711_PROXY_URL`` env var wins when set; setting it empty
+# disables the proxy.
+SEVEN_ELEVEN_PROXY_URL = "https://duskdeal-token-broker.siuwai.workers.dev"
+_PROXY_URL_ENV_VAR = "DUSKDEAL_711_PROXY_URL"
 
 # App SharedPreferences locations holding the encoded MID/GID
 # (from tw.net.pic.m.openpoint.storage.c5: a0()/n0() via na.tb.c).
@@ -154,6 +158,14 @@ _DEFAULT_MALL_KEY = 'ebcca305-2778-4e9c-9c2c-6d1df981f9ce'
 
 class SevenElevenAuthError(RuntimeError):
     """The LoveFood token exchange/refresh failed or is not configured."""
+
+
+class SevenElevenAuthMissing(SevenElevenAuthError, AuthMissingError):
+    """No local 7-ELEVEN credentials are configured (login mode)."""
+
+
+class SevenElevenAuthExpired(SevenElevenAuthError, AuthExpiredError):
+    """Configured 7-ELEVEN credentials are no longer accepted upstream."""
 
 
 def _crypto_available() -> bool:
@@ -348,31 +360,54 @@ def mid_gid_from_prefs(xml_texts: dict[str, str]) -> tuple[str, str]:
 
 
 def get_token_broker_url() -> str | None:
-    """Token broker base URL from env / mall.env / bundled default.
+    """Legacy ``DUSKDEAL_711_TOKEN_URL`` value from env / mall.env.
 
-    Setting ``DUSKDEAL_711_TOKEN_URL`` to an empty string explicitly
-    disables the broker (including the bundled default).
+    The token broker itself is retired and no default URL is bundled
+    any more; this only reports an explicitly configured value (used
+    by the legacy doctor check until it is generalized).
     """
     if "DUSKDEAL_711_TOKEN_URL" in os.environ:
         return os.environ["DUSKDEAL_711_TOKEN_URL"].strip().rstrip("/") or None
     url = _setting(*_TOKEN_BROKER_ENV_VARS)
     if url:
         return url.strip().rstrip("/")
-    return (_DEFAULT_TOKEN_BROKER_URL or None)
+    return None
 
 
-def has_live_credentials() -> bool:
-    """True when a token can be obtained without the CF Worker.
+def get_proxy_url() -> str | None:
+    """Data-proxy worker base URL: env wins, bundled default otherwise.
+
+    Setting ``DUSKDEAL_711_PROXY_URL`` to an empty string explicitly
+    disables the proxy (including the bundled default).
+    """
+    if _PROXY_URL_ENV_VAR in os.environ:
+        return os.environ[_PROXY_URL_ENV_VAR].strip().rstrip("/") or None
+    url = _setting(_PROXY_URL_ENV_VAR)
+    if url:
+        return url.strip().rstrip("/")
+    return (SEVEN_ELEVEN_PROXY_URL or "").strip().rstrip("/") or None
+
+
+def proxy_available() -> bool:
+    """True when a data-proxy worker URL is configured (proxy mode)."""
+    return get_proxy_url() is not None
+
+
+def has_login_credentials() -> bool:
+    """True when a token source is configured locally (login mode).
 
     Either a member token, refresh token or access token is supplied
-    directly, a token broker is configured, or mall credentials plus
-    ``cryptography`` are available.
+    directly (env / mall.env), or mall credentials plus
+    ``cryptography`` are available.  No worker URL counts here.
     """
     if get_env_member_token() or get_env_refresh_token() or get_env_access_token():
         return True
-    if get_token_broker_url():
-        return True
     return get_credentials() is not None and _crypto_available()
+
+
+def has_live_credentials() -> bool:
+    """True when either login credentials or the data proxy is usable."""
+    return has_login_credentials() or proxy_available()
 
 
 def _source_hash(source_key) -> str | None:
@@ -460,66 +495,8 @@ def _local_source_key() -> tuple | None:
 
 
 def _member_source_key() -> tuple | None:
-    """Local source if present, else the token broker (if configured)."""
-    local = _local_source_key()
-    if local is not None:
-        return local
-    broker_url = get_token_broker_url()
-    if broker_url:
-        return ("broker", broker_url)
-    return None
-
-
-def _fetch_broker_token(http, timeout: float, broker_url: str) -> str:
-    """Fetch a short-lived access token from the maintainer token broker.
-
-    The broker (see ``worker/``) holds the mall credentials and the
-    RefreshToken server-side; it returns only a short-lived
-    AccessToken, so end users need no credentials of their own.
-    """
-    session = http_client(http)
-    try:
-        response = session.post(
-            f"{broker_url}/token",
-            json={},
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "User-Agent": _TOKEN_REQUEST_HEADERS["User-Agent"],
-            },
-            timeout=timeout,
-        )
-    except requests.RequestException as exc:
-        raise SevenElevenAuthError(f"token broker request failed: {exc}") from exc
-
-    try:
-        payload = response.json()
-    except ValueError:
-        payload = None
-
-    if not response.ok or not isinstance(payload, dict):
-        detail = _error_detail(payload) if isinstance(payload, dict) else None
-        suffix = f": {detail}" if detail else ""
-        raise SevenElevenAuthError(
-            f"token broker request failed ({response.status_code}){suffix}"
-        )
-
-    access_token = payload.get("access_token") or payload.get("AccessToken")
-    if not isinstance(access_token, str) or not access_token:
-        raise SevenElevenAuthError("token broker response has no access token")
-
-    expires_at = payload.get("expires_at") or payload.get("expiresAt")
-    if isinstance(expires_at, (int, float)):
-        expires_epoch = float(expires_at) - 60
-    else:
-        expires_epoch = _token_expiry_epoch(access_token)
-
-    _CACHE["access_token"] = access_token
-    _CACHE["refresh_token"] = None
-    _CACHE["expires_at"] = expires_epoch
-    _CACHE["member_key"] = ("broker", broker_url)
-    _persist_access_token(("broker", broker_url))
-    return access_token
+    """Stable identity of the configured local token source, if any."""
+    return _local_source_key()
 
 
 def _resolve_member_token() -> str:
@@ -530,7 +507,7 @@ def _resolve_member_token() -> str:
 
     credentials = get_credentials()
     if credentials is None:
-        raise SevenElevenAuthError(
+        raise SevenElevenAuthMissing(
             "7-ELEVEN live API credentials are not configured; set "
             "DUSKDEAL_711_UNIOPEN_MEMBER_TOKEN, DUSKDEAL_711_REFRESH_TOKEN, "
             "or DUSKDEAL_711_MALL_KEY, DUSKDEAL_711_MID and DUSKDEAL_711_GID"
@@ -633,7 +610,12 @@ def _post_token(path: str, body: dict, http, timeout: float, label: str) -> dict
     if not response.ok:
         detail = _error_detail(payload)
         suffix = f": {detail}" if detail else ""
-        raise SevenElevenAuthError(
+        error_cls = (
+            SevenElevenAuthExpired
+            if response.status_code in (401, 403)
+            else SevenElevenAuthError
+        )
+        raise error_cls(
             f"7-ELEVEN {label} request failed ({response.status_code}){suffix}"
         )
     if not isinstance(payload, dict):
@@ -651,7 +633,7 @@ def _store_token_response(payload: dict, label: str, *, keep_refresh: bool) -> s
         or not element.get("AccessToken")
     ):
         suffix = f": {detail}" if detail else ""
-        raise SevenElevenAuthError(f"7-ELEVEN {label} failed{suffix}")
+        raise SevenElevenAuthExpired(f"7-ELEVEN {label} failed{suffix}")
 
     access_token = element["AccessToken"]
     refresh_token = element.get("RefreshToken")
@@ -775,7 +757,7 @@ def get_access_token(
 
     Thread-safe: concurrent callers on a cold cache are serialized
     through ``_TOKEN_LOCK`` and re-check the in-process/disk cache
-    once inside the lock, so only one broker/exchange request fires.
+    once inside the lock, so only one exchange request fires.
     """
     with _TOKEN_LOCK:
         return _get_access_token_unlocked(
@@ -794,33 +776,16 @@ def _get_access_token_unlocked(
         # Raises with a message describing the missing configuration,
         # unless a member token can be resolved another way.
         _resolve_member_token()
-        raise SevenElevenAuthError("7-ELEVEN live API is not configured")
+        raise SevenElevenAuthMissing("7-ELEVEN live API is not configured")
 
     if not force_refresh:
         env_access = get_env_access_token()
         if env_access:
             if _token_expiry_epoch(env_access) <= time.time():
-                raise SevenElevenAuthError(
+                raise SevenElevenAuthExpired(
                     "7-ELEVEN access token from DUSKDEAL_711_ACCESS_TOKEN is expired"
                 )
             return env_access
-
-    # Token broker: only when no local credential source is configured
-    # (explicit local credentials always win over the bundled broker).
-    broker_url = get_token_broker_url()
-    if broker_url and _local_source_key() is None:
-        if (
-            not force_refresh
-            and _CACHE["access_token"]
-            and _CACHE["member_key"] == ("broker", broker_url)
-            and time.time() < _CACHE["expires_at"]
-        ):
-            return _CACHE["access_token"]
-        if not force_refresh:
-            disk_token = _load_access_token(("broker", broker_url))
-            if disk_token:
-                return disk_token
-        return _fetch_broker_token(http, timeout, broker_url)
 
     if (
         not force_refresh
@@ -1232,8 +1197,6 @@ def credential_status() -> dict:
         }
     broker_url = get_token_broker_url()
     _, broker_source = _setting_with_source(*_TOKEN_BROKER_ENV_VARS)
-    if broker_url and broker_source == "none":
-        broker_source = "bundled"
     status["token_broker"] = {
         "configured": bool(broker_url),
         "source": broker_source if broker_url else "none",

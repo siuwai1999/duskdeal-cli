@@ -2,15 +2,21 @@
 
 Upstream: OPENPOINT LoveFood API on ``lovefood.openpoint.com.tw``
 (``Search/FrontendStoreItemStock/GetNearbyStoreList`` and
-``GetStoreDetail``), called directly with an access token obtained
-via the ``v1/auth/exchange`` (+ ``v1/auth/refresh``) flow in
+``GetStoreDetail``).  Two modes share one transport boundary
+(:func:`_post_live`): ``login`` calls the upstream directly with an
+access token obtained via the ``v1/auth/exchange`` (+
+``v1/auth/refresh``) flow in
 :mod:`adapters.seven_eleven_tw.auth`, matching the official LoveFood
-web frontend. This module never calls Friendly-Cat's Cloudflare
-Worker proxy (``proxy.friendlycat.app``), and there is no static
-catalog fallback: without live credentials (see ``auth.py``) queries
-raise :class:`SevenElevenError` instead of fabricating stock-free
-store listings. Product prices are filled in from 7-ELEVEN's
-official freshfoods feed directly (see
+web frontend; ``proxy`` POSTs the same body/params to the private
+worker data proxy (``/proxy/711/<endpoint>``), which injects its own
+token worker-side and returns the upstream JSON unchanged — no
+client token ever reaches the worker, and the retired token broker
+is gone. This module never calls Friendly-Cat's Cloudflare Worker
+proxy (``proxy.friendlycat.app``), and there is no static catalog
+fallback: without usable login credentials or proxy (see
+``auth.py``) queries raise instead of fabricating stock-free store
+listings. Product prices are filled in from 7-ELEVEN's official
+freshfoods feed directly (see
 ``adapters.seven_eleven_tw.catalog``).
 """
 
@@ -18,6 +24,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -28,6 +35,7 @@ import requests
 from adapters import cache as disk_cache
 from adapters.base import AdapterError, SearchResults
 from adapters.http_client import http_client
+from adapters.proxy_client import proxy_post_json
 from adapters.seven_eleven_tw import auth, catalog as seven_catalog
 
 # Direct upstream LoveFood API (no CF Worker in between).
@@ -51,6 +59,12 @@ _STORE_INFO_NAMESPACE = "seven-store-info"
 
 CHAIN = "seven-eleven-tw"
 DISPLAY_NAME = "7-ELEVEN"
+PROXY_URL_ENV_VAR = "DUSKDEAL_711_PROXY_URL"
+# Private data-proxy worker base URL bundled with the CLI (the worker
+# formerly hosting the retired token broker; it now only forwards
+# whitelisted upstream JSON).  ``DUSKDEAL_711_PROXY_URL`` wins when
+# set; setting it empty disables the proxy.
+SEVEN_ELEVEN_PROXY_URL = "https://duskdeal-token-broker.siuwai.workers.dev"
 # Store lookup without coordinates falls back to Taipei City Hall
 # (see store_with_warnings below).
 DEFAULT_COORDINATES = (25.033, 121.565)
@@ -71,9 +85,44 @@ class SevenElevenError(AdapterError):
     """The 7-ELEVEN upstream API failed or returned unexpected data."""
 
 
+class SevenElevenAuthMissing(auth.SevenElevenAuthMissing, SevenElevenError):
+    """No local 7-ELEVEN login credentials are configured."""
+
+
+class SevenElevenAuthExpired(auth.SevenElevenAuthExpired, SevenElevenError):
+    """Configured 7-ELEVEN login credentials are no longer accepted."""
+
+
+def has_login_credentials() -> bool:
+    """True when a local token source is configured (login mode)."""
+    return auth.has_login_credentials()
+
+
+def _proxy_base_url() -> str:
+    if PROXY_URL_ENV_VAR in os.environ:
+        return os.environ[PROXY_URL_ENV_VAR].strip().rstrip("/")
+    return (SEVEN_ELEVEN_PROXY_URL or "").strip().rstrip("/")
+
+
+def proxy_available() -> bool:
+    """True when a data-proxy worker URL is configured (proxy mode)."""
+    return bool(_proxy_base_url())
+
+
 def has_live_credentials() -> bool:
-    """True when a member token can be exchanged for a live call."""
-    return auth.has_live_credentials()
+    """True when either login credentials or the data proxy is usable."""
+    return has_login_credentials() or proxy_available()
+
+
+def _accepts_kw(fn, name: str) -> bool:
+    """True when ``fn`` can be called with keyword ``name``."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return True
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
 
 def get_access_token() -> str:
@@ -83,10 +132,10 @@ def get_access_token() -> str:
 
 def _require_live_credentials() -> None:
     if not has_live_credentials():
-        raise SevenElevenError(
+        raise SevenElevenAuthMissing(
             "7-ELEVEN live API credentials not configured "
-            "(DUSKDEAL_711_MALL_KEY/MID/GID or token broker); "
-            "there is no static catalog fallback"
+            "(DUSKDEAL_711_MALL_KEY/MID/GID or member/refresh/access "
+            "token); there is no static catalog fallback"
         )
 
 
@@ -134,6 +183,8 @@ def nearby_stock(
         # --limit slot.  Search summaries pass filter_zero=False and
         # keep zero stores for the merge (total_qty 0 semantics).
         kwargs["filter_zero"] = True
+    if _accepts_kw(_nearby_stock_live, "mode"):
+        kwargs["mode"] = "login"
     return _nearby_stock_live(latitude, longitude, http, timeout, **kwargs)
 
 
@@ -148,7 +199,10 @@ def store_stock(
     """Return near-expiry stock for one store by store number (live only)."""
     _require_live_credentials()
     http = http_client(session)
-    return _store_stock_live(store_id, latitude, longitude, http, timeout)
+    kwargs: dict = {}
+    if _accepts_kw(_store_stock_live, "mode"):
+        kwargs["mode"] = "login"
+    return _store_stock_live(store_id, latitude, longitude, http, timeout, **kwargs)
 
 
 def stores_by_keyword(
@@ -156,6 +210,7 @@ def stores_by_keyword(
     *,
     timeout: float = DEFAULT_TIMEOUT,
     session: requests.Session | None = None,
+    mode: str = "login",
 ) -> list[dict]:
     """Search stores by name/address keyword via the official LoveFood API.
 
@@ -166,12 +221,13 @@ def stores_by_keyword(
     """
     _require_live_credentials()
     http = http_client(session)
-    payload = _post_live(
+    payload = _call_post_live(
         STORE_BY_ADDRESS_PATH,
         {},
         http,
         timeout,
         params={"keyword": keyword},
+        mode=mode,
     )
     element = payload.get("element")
     if not isinstance(element, list):
@@ -229,7 +285,8 @@ def store_with_warnings(
 _SEARCH_MERGE_RADIUS_M = 3000.0
 
 
-def search_stores(
+def _search_stores_mode(
+    mode: str,
     keyword: str,
     latitude: float,
     longitude: float,
@@ -272,6 +329,8 @@ def search_stores(
             p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
         ):
             kwargs["enrich"] = False
+        if _accepts_kw(_nearby_stock_live, "mode"):
+            kwargs["mode"] = mode
         try:
             summary_box["result"] = _nearby_stock_live(
                 latitude, longitude, http, timeout, **kwargs
@@ -281,7 +340,7 @@ def search_stores(
 
     summary_thread = threading.Thread(target=fetch_summary, daemon=True)
     summary_thread.start()
-    hits = stores_by_keyword(keyword, timeout=timeout, session=http)
+    hits = stores_by_keyword(keyword, timeout=timeout, session=http, mode=mode)
     if not hits:
         return SearchResults([])
 
@@ -348,10 +407,11 @@ def search_stores(
             detail_timeout = (
                 min(timeout, _ENRICH_TIMEOUT) if timeout else _ENRICH_TIMEOUT
             )
-            try:
-                auth.get_access_token(http, timeout=detail_timeout)
-            except Exception:
-                pass
+            if mode == "login":
+                try:
+                    auth.get_access_token(http, timeout=detail_timeout)
+                except Exception:
+                    pass
 
             def fetch_detail(hit):
                 try:
@@ -366,7 +426,8 @@ def search_stores(
                     if lng is None:
                         lng = DEFAULT_COORDINATES[1]
                     detail = _detail_store(
-                        hit.get("store_id"), lat, lng, http, detail_timeout
+                        hit.get("store_id"), lat, lng, http, detail_timeout,
+                        mode=mode,
                     )
                 except Exception as exc:
                     return hit, None, exc
@@ -391,9 +452,25 @@ def search_stores(
                     merged.append(hit)
     # Product-name detail backfill + prices only for hits that
     # survived slicing and actually merged (far hits untouched).
-    _fill_store_products(merged, latitude, longitude, http, timeout)
+    _fill_store_products(merged, latitude, longitude, http, timeout, mode=mode)
     _enrich_store_prices(merged, http)
     return SearchResults(hits, warnings=warnings)
+
+
+def search_stores(
+    keyword: str,
+    latitude: float,
+    longitude: float,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    session: requests.Session | None = None,
+    limit: int | None = None,
+) -> list[dict]:
+    """Public search entry point; keeps login-mode behavior."""
+    return _search_stores_mode(
+        "login", keyword, latitude, longitude,
+        timeout=timeout, session=session, limit=limit,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -401,18 +478,87 @@ def search_stores(
 # ---------------------------------------------------------------------------
 
 
-def _post_live(path: str, body: dict, http, timeout: float, params: dict | None = None) -> dict:
-    """POST to the LoveFood API with a Bearer token.
+def _classified_auth_error(exc: BaseException) -> SevenElevenError:
+    """Map an auth-layer error to the stock-level error taxonomy."""
+    if isinstance(exc, auth.SevenElevenAuthMissing):
+        return SevenElevenAuthMissing(str(exc))
+    if isinstance(exc, auth.SevenElevenAuthExpired):
+        return SevenElevenAuthExpired(str(exc))
+    return SevenElevenError(str(exc))
 
-    On 401 the token is renewed once via ``v1/auth/refresh``; if that
-    fails, a fresh exchange is performed and the call retried once
-    more. This mirrors the official web frontend's interceptor.
-    ``params`` are extra query parameters merged with ``token``.
+
+def _validate_live_payload(payload) -> dict:
+    if not isinstance(payload, dict):
+        raise SevenElevenError("7-ELEVEN stock response was not an object")
+    if payload.get("isSuccess") is False:
+        raise SevenElevenError(
+            str(payload.get("message") or "7-ELEVEN stock query was rejected")
+        )
+    return payload
+
+
+def _call_post_live(path, body, http, timeout, params=None, mode="login") -> dict:
+    """Call ``_post_live``; omit ``mode`` for older test doubles."""
+    kwargs: dict = {}
+    if _accepts_kw(_post_live, "mode"):
+        kwargs["mode"] = mode
+    return _post_live(path, body, http, timeout, params=params, **kwargs)
+
+
+def _post_live(
+    path: str,
+    body: dict,
+    http,
+    timeout: float,
+    params: dict | None = None,
+    mode: str = "login",
+) -> dict:
+    """POST to the LoveFood API via the transport selected by ``mode``.
+
+    ``login``: direct upstream call with a Bearer token from the
+    exchange/refresh flow.  On 401 the token is renewed once via
+    ``v1/auth/refresh``; if that fails, a fresh exchange is performed
+    and the call retried once more (mirroring the official web
+    frontend).  Missing credentials raise
+    :class:`SevenElevenAuthMissing`; a still-401 retry raises
+    :class:`SevenElevenAuthExpired`, letting the mode resolver fall
+    back to proxy.
+
+    ``proxy``: same body/params POSTed to
+    ``{SEVEN_ELEVEN_PROXY_URL}/proxy/711/<endpoint>`` via
+    :func:`adapters.proxy_client.proxy_post_json`; no client token
+    is sent.  Proxy failures (including non-JSON) raise plain
+    :class:`SevenElevenError` so the resolver does not fall through.
+
+    ``params`` are extra query parameters (merged with ``token`` in
+    login mode).
     """
+    if mode == "proxy":
+        base = _proxy_base_url()
+        if not base:
+            raise SevenElevenAuthMissing(
+                "7-ELEVEN data proxy not configured: set "
+                f"{PROXY_URL_ENV_VAR} to the private worker URL"
+            )
+        endpoint = path.rsplit("/", 1)[-1]
+        try:
+            payload = proxy_post_json(
+                f"{base}/proxy/711/{endpoint}",
+                body,
+                params=params,
+                timeout=timeout,
+                session=http,
+            )
+        except AdapterError as exc:
+            raise SevenElevenError(
+                f"7-ELEVEN stock query failed via proxy: {exc}"
+            ) from exc
+        return _validate_live_payload(payload)
+
     try:
         token = auth.get_access_token(http, timeout=timeout)
     except auth.SevenElevenAuthError as exc:
-        raise SevenElevenError(str(exc)) from exc
+        raise _classified_auth_error(exc) from exc
 
     def do_post(access_token: str):
         try:
@@ -439,11 +585,13 @@ def _post_live(path: str, body: dict, http, timeout: float, params: dict | None 
                     http, timeout=timeout, force_refresh=True
                 )
             except auth.SevenElevenAuthError as exc:
-                raise SevenElevenError(str(exc)) from exc
+                raise _classified_auth_error(exc) from exc
         response = do_post(token)
 
     if response.status_code == 401:
-        raise SevenElevenError("7-ELEVEN stock query failed (401 after token refresh)")
+        raise SevenElevenAuthExpired(
+            "7-ELEVEN stock query failed (401 after token refresh)"
+        )
 
     if not response.ok:
         raise SevenElevenError(
@@ -457,13 +605,7 @@ def _post_live(path: str, body: dict, http, timeout: float, params: dict | None 
             "7-ELEVEN stock response was not valid JSON"
         ) from exc
 
-    if not isinstance(payload, dict):
-        raise SevenElevenError("7-ELEVEN stock response was not an object")
-    if payload.get("isSuccess") is False:
-        raise SevenElevenError(
-            str(payload.get("message") or "7-ELEVEN stock query was rejected")
-        )
-    return payload
+    return _validate_live_payload(payload)
 
 
 def _disk_store_info(store_id) -> dict | None:
@@ -483,7 +625,7 @@ def _cache_store_info(match: dict | None) -> None:
         )
 
 
-def cached_store_by_id(store_id, http, timeout: float = _ENRICH_TIMEOUT) -> dict | None:
+def cached_store_by_id(store_id, http, timeout: float = _ENRICH_TIMEOUT, mode: str = "login") -> dict | None:
     """Store directory entry by number: disk cache first, live API second.
 
     The live fallback queries ``GetStoreByAddress`` with the given
@@ -492,7 +634,7 @@ def cached_store_by_id(store_id, http, timeout: float = _ENRICH_TIMEOUT) -> dict
     hit = _disk_store_info(store_id)
     if hit is not None:
         return hit
-    found = stores_by_keyword(str(store_id), timeout=timeout, session=http)
+    found = stores_by_keyword(str(store_id), timeout=timeout, session=http, mode=mode)
     match = next(
         (dict(s) for s in found if s.get("store_id") == str(store_id)), None
     )
@@ -500,7 +642,7 @@ def cached_store_by_id(store_id, http, timeout: float = _ENRICH_TIMEOUT) -> dict
     return match
 
 
-def _fill_store_info(stores: list[dict], latitude, longitude, http, timeout) -> None:
+def _fill_store_info(stores: list[dict], latitude, longitude, http, timeout, mode: str = "login") -> None:
     """Fill address/coords from the official online store search, fail-soft.
 
     Stock payloads carry only StoreNo/StoreName/Distance/RemainingQty/
@@ -535,17 +677,18 @@ def _fill_store_info(stores: list[dict], latitude, longitude, http, timeout) -> 
         elif store.get("store_id"):
             to_fetch.append(store)
     if to_fetch:
-        # Warm the token cache in the main thread first so concurrent
-        # lookups never race a token exchange/refresh.
-        try:
-            auth.get_access_token(http, timeout=enrich_timeout)
-        except Exception:
-            pass
+        if mode == "login":
+            # Warm the token cache in the main thread first so concurrent
+            # lookups never race a token exchange/refresh.
+            try:
+                auth.get_access_token(http, timeout=enrich_timeout)
+            except Exception:
+                pass
 
         def fetch(store):
             try:
                 match = cached_store_by_id(
-                    store["store_id"], http, timeout=enrich_timeout
+                    store["store_id"], http, timeout=enrich_timeout, mode=mode
                 )
             except Exception:
                 return store, None
@@ -575,9 +718,9 @@ def _needs_product_detail(store: dict) -> bool:
     return False
 
 
-def _detail_store(store_id, latitude, longitude, http, timeout) -> dict | None:
+def _detail_store(store_id, latitude, longitude, http, timeout, mode: str = "login") -> dict | None:
     """Normalized store from GetStoreDetail, or None unless StoreNo matches."""
-    payload = _post_live(
+    payload = _call_post_live(
         STORE_DETAIL_PATH,
         {
             "StoreNo": store_id,
@@ -585,6 +728,7 @@ def _detail_store(store_id, latitude, longitude, http, timeout) -> dict | None:
         },
         http,
         timeout,
+        mode=mode,
     )
     element = payload.get("element") or {}
     item = element.get("StoreStockItem") if isinstance(element, dict) else None
@@ -597,13 +741,13 @@ def _detail_store(store_id, latitude, longitude, http, timeout) -> dict | None:
     )
 
 
-def _detail_categories(store_id, latitude, longitude, http, timeout):
+def _detail_categories(store_id, latitude, longitude, http, timeout, mode: str = "login"):
     """Normalized categories from GetStoreDetail, or None on any mismatch."""
-    store = _detail_store(store_id, latitude, longitude, http, timeout)
+    store = _detail_store(store_id, latitude, longitude, http, timeout, mode=mode)
     return store["categories"] if store else None
 
 
-def _fill_store_products(stores, latitude, longitude, http, timeout) -> None:
+def _fill_store_products(stores, latitude, longitude, http, timeout, mode: str = "login") -> None:
     """Backfill product names from GetStoreDetail, fail-soft per store.
 
     ``GetNearbyStoreList`` summaries carry no ItemList, so stores with
@@ -620,12 +764,13 @@ def _fill_store_products(stores, latitude, longitude, http, timeout) -> None:
     if not targets:
         return
     detail_timeout = min(timeout, _ENRICH_TIMEOUT) if timeout else _ENRICH_TIMEOUT
-    # Warm the token cache in the main thread first so concurrent
-    # detail lookups never race a token exchange/refresh.
-    try:
-        auth.get_access_token(http, timeout=detail_timeout)
-    except Exception:
-        pass
+    if mode == "login":
+        # Warm the token cache in the main thread first so concurrent
+        # detail lookups never race a token exchange/refresh.
+        try:
+            auth.get_access_token(http, timeout=detail_timeout)
+        except Exception:
+            pass
 
     def fetch(store):
         try:
@@ -640,7 +785,7 @@ def _fill_store_products(stores, latitude, longitude, http, timeout) -> None:
             if lng is None:
                 lng = DEFAULT_COORDINATES[1]
             categories = _detail_categories(
-                store["store_id"], lat, lng, http, detail_timeout
+                store["store_id"], lat, lng, http, detail_timeout, mode=mode
             )
         except Exception:
             return store, None
@@ -684,6 +829,7 @@ def enrich_stores(
     *,
     session: requests.Session | None = None,
     timeout: float = DEFAULT_TIMEOUT,
+    mode: str = "login",
 ) -> None:
     """Fill address/coords + prices on already-fetched summaries, in place.
 
@@ -695,8 +841,8 @@ def enrich_stores(
     if not stores:
         return
     http = http_client(session)
-    _fill_store_info(stores, latitude, longitude, http, timeout)
-    _fill_store_products(stores, latitude, longitude, http, timeout)
+    _fill_store_info(stores, latitude, longitude, http, timeout, mode=mode)
+    _fill_store_products(stores, latitude, longitude, http, timeout, mode=mode)
     _enrich_store_prices(stores, http)
 
 
@@ -727,16 +873,18 @@ def _nearby_stock_live(
     fill_info: bool = True,
     enrich: bool = True,
     filter_zero: bool = False,
+    mode: str = "login",
 ) -> list[dict]:
     # Price-index load is independent of the stock call: start it now,
     # collect it at enrichment time below.
     prime = _prime_price_index(http) if enrich else None
     location = {"Latitude": latitude, "Longitude": longitude}
-    payload = _post_live(
+    payload = _call_post_live(
         NEARBY_STORE_LIST_PATH,
         {"CurrentLocation": location, "SearchLocation": location},
         http,
         timeout,
+        mode=mode,
     )
     element = payload.get("element") or {}
     items = element.get("StoreStockItemList") if isinstance(element, dict) else None
@@ -759,37 +907,37 @@ def _nearby_stock_live(
     if limit is not None:
         stores = stores[:limit]
     if enrich and fill_info:
-        _fill_store_info(stores, latitude, longitude, http, timeout)
+        _fill_store_info(stores, latitude, longitude, http, timeout, mode=mode)
         stores.sort(
             key=lambda s: s["distance_m"] if s["distance_m"] is not None else float("inf")
         )
     if enrich:
-        _fill_store_products(stores, latitude, longitude, http, timeout)
+        _fill_store_products(stores, latitude, longitude, http, timeout, mode=mode)
         if prime is not None:
             prime.join()
         _enrich_store_prices(stores, http)
     return stores
 
 
-def _store_exists(store_id, http, timeout) -> bool | None:
+def _store_exists(store_id, http, timeout, mode: str = "login") -> bool | None:
     """True/False whether the store number exists; None when unknown
     (the existence check itself failed, so callers keep the original
     upstream error instead of masking it as not-found)."""
     try:
         # Supplementary probe: disk cache first, short enrichment deadline.
         match = cached_store_by_id(
-            str(store_id), http, timeout=min(timeout, _ENRICH_TIMEOUT)
+            str(store_id), http, timeout=min(timeout, _ENRICH_TIMEOUT), mode=mode
         )
     except Exception:
         return None
     return match is not None
 
 
-def _store_stock_live(store_id, latitude, longitude, http, timeout) -> dict | None:
+def _store_stock_live(store_id, latitude, longitude, http, timeout, mode: str = "login") -> dict | None:
     # Fetch the price index concurrently with the detail call below.
     prime = _prime_price_index(http)
     try:
-        payload = _post_live(
+        payload = _call_post_live(
             STORE_DETAIL_PATH,
             {
                 "StoreNo": store_id,
@@ -797,17 +945,20 @@ def _store_stock_live(store_id, latitude, longitude, http, timeout) -> dict | No
             },
             http,
             timeout,
+            mode=mode,
         )
     except SevenElevenError:
         # A nonexistent store number fails upstream with a generic
         # message; distinguish it so callers get store_not_found.
-        if _store_exists(store_id, http, timeout) is False:
+        # Auth errors keep propagating: the existence probe fails soft
+        # to "unknown" then, so the original error surfaces.
+        if _store_exists(store_id, http, timeout, mode=mode) is False:
             return None
         raise
     element = payload.get("element") or {}
     item = element.get("StoreStockItem") if isinstance(element, dict) else None
     if not isinstance(item, dict):
-        if _store_exists(store_id, http, timeout) is False:
+        if _store_exists(store_id, http, timeout, mode=mode) is False:
             return None
         raise SevenElevenError(
             "7-ELEVEN store detail response did not contain StoreStockItem"
@@ -821,7 +972,7 @@ def _store_stock_live(store_id, latitude, longitude, http, timeout) -> dict | No
         raise SevenElevenError(
             f"7-ELEVEN store detail returned store {store['store_id']}, expected {store_id}"
         )
-    _fill_store_info([store], latitude, longitude, http, timeout)
+    _fill_store_info([store], latitude, longitude, http, timeout, mode=mode)
     prime.join()
     _enrich_store_prices([store], http)
     return store
@@ -937,6 +1088,66 @@ def _normalize_live_categories(raw_categories) -> list[dict]:
             }
         )
     return categories
+
+
+# ---------------------------------------------------------------------------
+# Mode handlers (see adapters.base.MODE_HANDLERS contract)
+# ---------------------------------------------------------------------------
+
+
+def _nearby_stock_login(latitude, longitude, *, timeout=DEFAULT_TIMEOUT, session=None, limit=None, enrich=True):
+    return nearby_stock(
+        latitude, longitude,
+        timeout=timeout, session=session, limit=limit, enrich=enrich,
+    )
+
+
+def _nearby_stock_proxy(latitude, longitude, *, timeout=DEFAULT_TIMEOUT, session=None, limit=None, enrich=True):
+    return _nearby_stock_live(
+        latitude, longitude, http_client(session), timeout,
+        limit=limit, enrich=enrich, filter_zero=True, mode="proxy",
+    )
+
+
+def _store_stock_login(store_id, latitude, longitude, *, timeout=DEFAULT_TIMEOUT, session=None):
+    return store_stock(
+        store_id, latitude, longitude, timeout=timeout, session=session
+    )
+
+
+def _store_stock_proxy(store_id, latitude, longitude, *, timeout=DEFAULT_TIMEOUT, session=None):
+    return _store_stock_live(
+        store_id, latitude, longitude, http_client(session), timeout,
+        mode="proxy",
+    )
+
+
+def _search_stores_login(keyword, latitude, longitude, *, timeout=DEFAULT_TIMEOUT, session=None, limit=None):
+    return _search_stores_mode(
+        "login", keyword, latitude, longitude,
+        timeout=timeout, session=session, limit=limit,
+    )
+
+
+def _search_stores_proxy(keyword, latitude, longitude, *, timeout=DEFAULT_TIMEOUT, session=None, limit=None):
+    return _search_stores_mode(
+        "proxy", keyword, latitude, longitude,
+        timeout=timeout, session=session, limit=limit,
+    )
+
+
+MODE_HANDLERS = {
+    "login": {
+        "nearby": _nearby_stock_login,
+        "store": _store_stock_login,
+        "search": _search_stores_login,
+    },
+    "proxy": {
+        "nearby": _nearby_stock_proxy,
+        "store": _store_stock_proxy,
+        "search": _search_stores_proxy,
+    },
+}
 
 
 def _as_number(value) -> float | None:
