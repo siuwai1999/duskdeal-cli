@@ -46,6 +46,18 @@ Optional stock attributes:
                                 encapsulates chain-specific policy
     ``store_with_warnings(store_id, lat, lng) -> (store|None, warnings)``
                                 same, for single-store detail
+    ``MODE_HANDLERS``         ``{mode: {"nearby": fn, "store": fn,
+                                "search": fn|None}}`` declaring how each
+                                mode (``direct``/``login``/``proxy``, tried
+                                in that order) serves each operation;
+                                handler signatures match ``nearby_stock`` /
+                                ``store_stock`` / ``search_stores`` above.
+                                Absent = legacy single direct mode.
+    ``has_login_credentials()`` / ``proxy_available()``
+                                optional predicates the mode resolver
+                                consults for login/proxy availability
+                                (absent = available); ``credential_status()``
+                                is an optional status hook for doctor
 
 Catalog module contract (``adapters/<name>/catalog.py``), all
 optional and all fail-soft (``[]`` / ``None`` on upstream failure):
@@ -70,6 +82,7 @@ import importlib.util
 import inspect
 import unicodedata
 from dataclasses import dataclass
+from enum import StrEnum
 from types import ModuleType
 from typing import Any, Callable
 
@@ -86,6 +99,33 @@ class AdapterError(RuntimeError):
 
 class MissingCoordinatesError(AdapterError):
     """Store lookup was called without coordinates the chain requires."""
+
+
+class AuthMissingError(AdapterError):
+    """No credentials are configured for the attempted mode.
+
+    One of the only two errors that let the mode resolver fall back
+    to the next mode (see ``MODE_ORDER``).
+    """
+
+
+class AuthExpiredError(AdapterError):
+    """Configured credentials are present but no longer valid.
+
+    One of the only two errors that let the mode resolver fall back
+    to the next mode (see ``MODE_ORDER``).
+    """
+
+
+class Mode(StrEnum):
+    """How an adapter obtains its data."""
+
+    DIRECT = "direct"
+    LOGIN = "login"
+    PROXY = "proxy"
+
+
+MODE_ORDER: tuple[Mode, ...] = (Mode.DIRECT, Mode.LOGIN, Mode.PROXY)
 
 
 class SearchResults(list):
@@ -142,6 +182,138 @@ def _call_nearby_stock(stock: Any, latitude: float, longitude: float, limit, enr
     return stock.nearby_stock(latitude, longitude, **kwargs)
 
 
+class _ModeUnavailable(Exception):
+    """Internal: the selected mode has no handler for this operation."""
+
+
+_NO_SEARCH_HANDLER = object()
+
+
+def _legacy_nearby_handler(stock: Any) -> Callable:
+    """Direct nearby handler from legacy hooks (looked up at call time)."""
+
+    def handler(latitude, longitude, limit=None, enrich=True):
+        hook = getattr(stock, "nearby_with_warnings", None)
+        if callable(hook):
+            kwargs: dict[str, Any] = {}
+            if _accepts(hook, "limit"):
+                kwargs["limit"] = limit
+            if _accepts(hook, "enrich"):
+                kwargs["enrich"] = enrich
+            return hook(latitude, longitude, **kwargs)
+        return _call_nearby_stock(stock, latitude, longitude, limit, enrich)
+
+    return handler
+
+
+def _legacy_store_handler(stock: Any) -> Callable:
+    """Direct store handler from legacy hooks (looked up at call time).
+
+    Tagged ``_duskdeal_store_hook_style`` when a ``store_with_warnings``
+    hook exists at normalization time: such hooks accept ``None``
+    coordinates and do their own defaulting, so ``store_detail`` must
+    not apply its default/missing-coordinates handling before them
+    (exactly as before modes existed).
+    """
+
+    def handler(store_id, latitude, longitude):
+        hook = getattr(stock, "store_with_warnings", None)
+        if callable(hook):
+            return hook(store_id, latitude, longitude)
+        return stock.store_stock(store_id, latitude, longitude)
+
+    handler._duskdeal_store_hook_style = callable(  # type: ignore[attr-defined]
+        getattr(stock, "store_with_warnings", None)
+    )
+    return handler
+
+
+def _legacy_search_handler(stock: Any) -> Callable:
+    """Direct search handler from the legacy ``search_stores`` hook.
+
+    Returns the ``_NO_SEARCH_HANDLER`` sentinel when the module has
+    no such hook, so the caller falls back to nearby filtering.
+    """
+
+    def handler(keyword, latitude, longitude, limit=None):
+        hook = getattr(stock, "search_stores", None)
+        if callable(hook):
+            kwargs = {"limit": limit} if _accepts(hook, "limit") else {}
+            return hook(keyword, latitude, longitude, **kwargs)
+        return _NO_SEARCH_HANDLER
+
+    return handler
+
+
+def _normalize_mode_handlers(stock: Any) -> dict[Mode, dict[str, Callable | None]]:
+    """Resolve a stock module's mode declarations to ``Mode`` keys.
+
+    Without ``MODE_HANDLERS`` the module is a legacy single-direct
+    adapter composed from ``nearby_stock`` / ``store_stock`` /
+    ``search_stores`` (plus the ``*_with_warnings`` hooks).  When
+    ``MODE_HANDLERS`` is declared, string keys become :class:`Mode`
+    values and missing operations of a declared *direct* mode are
+    supplemented from those same legacy hooks; other modes keep
+    ``None`` for operations they do not offer.
+    """
+    raw = getattr(stock, "MODE_HANDLERS", None)
+    if raw is None:
+        return {
+            Mode.DIRECT: {
+                "nearby": _legacy_nearby_handler(stock),
+                "store": _legacy_store_handler(stock),
+                "search": _legacy_search_handler(stock),
+            }
+        }
+    handlers: dict[Mode, dict[str, Callable | None]] = {}
+    items = raw.items() if isinstance(raw, dict) else []
+    for key, ops in items:
+        try:
+            mode = Mode(key)  # accepts "direct" and Mode.DIRECT alike
+        except (TypeError, ValueError):
+            continue
+        if isinstance(ops, dict):
+            get_op = ops.get
+        else:
+            get_op = lambda name, _ops=ops: getattr(_ops, name, None)  # noqa: E731
+        handlers[mode] = {
+            "nearby": get_op("nearby"),
+            "store": get_op("store"),
+            "search": get_op("search"),
+        }
+    if Mode.DIRECT in handlers:
+        direct = handlers[Mode.DIRECT]
+        if direct["nearby"] is None:
+            direct["nearby"] = _legacy_nearby_handler(stock)
+        if direct["store"] is None:
+            direct["store"] = _legacy_store_handler(stock)
+        if direct["search"] is None:
+            direct["search"] = _legacy_search_handler(stock)
+    return handlers
+
+
+def _run_nearby_handler(handler: Callable, latitude, longitude, limit, enrich):
+    """Call a nearby handler; normalize ``(stores, warnings)`` tuples."""
+    kwargs: dict[str, Any] = {}
+    if _accepts(handler, "limit"):
+        kwargs["limit"] = limit
+    if _accepts(handler, "enrich"):
+        kwargs["enrich"] = enrich
+    result = handler(latitude, longitude, **kwargs)
+    if isinstance(result, tuple):  # nearby_with_warnings-style hooks
+        stores, warnings = result
+        stores = list(stores or [])
+        if limit is not None:
+            stores = sorted(
+                stores,
+                key=lambda s: s.get("distance_m")
+                if isinstance(s.get("distance_m"), (int, float))
+                else float("inf"),
+            )[:limit]
+        return stores, list(warnings or [])
+    return list(result or []), []
+
+
 def _flatten_products(stores: list[dict]) -> list[dict]:
     products: list[dict] = []
     for store in stores or []:
@@ -184,6 +356,78 @@ class Adapter:
     requires_coordinates: bool = False
     default_coordinates: tuple[float, float] | None = None
     catalog_module: Any | None = None
+    mode_handlers: dict[Mode, dict[str, Callable | None]] | None = None
+
+    # -- mode contract ---------------------------------------------------
+
+    def _resolved_mode_handlers(self) -> dict[Mode, dict[str, Callable | None]]:
+        if self.mode_handlers is not None:
+            return self.mode_handlers
+        return _normalize_mode_handlers(self.stock)
+
+    @property
+    def modes(self) -> tuple[Mode, ...]:
+        """Declared modes, in resolver priority order."""
+        handlers = self._resolved_mode_handlers()
+        return tuple(mode for mode in MODE_ORDER if mode in handlers)
+
+    def mode_available(self, mode: Mode) -> bool:
+        """True when ``mode`` is declared and usable right now.
+
+        Direct needs only its declaration; login additionally needs
+        ``has_login_credentials()`` and proxy ``proxy_available()``
+        when the stock module defines those hooks (no hook = assumed
+        available).
+        """
+        try:
+            mode = Mode(mode)
+        except (TypeError, ValueError):
+            return False
+        if mode not in self._resolved_mode_handlers():
+            return False
+        if mode is Mode.DIRECT:
+            return True
+        hook_name = (
+            "has_login_credentials" if mode is Mode.LOGIN else "proxy_available"
+        )
+        hook = getattr(self.stock, hook_name, None)
+        if callable(hook):
+            return bool(hook())
+        return True
+
+    def _with_mode_fallback(self, attempt: Callable) -> Any:
+        """Run ``attempt(mode, handlers)`` for the first mode that works.
+
+        Modes are tried in ``MODE_ORDER``; only ``AuthMissingError`` /
+        ``AuthExpiredError`` fall through to the next mode.  When no
+        mode succeeds, the last ``AuthExpiredError`` wins, else the
+        last ``AuthMissingError``, else a synthesized
+        ``AuthMissingError`` (nothing declared/available for the op).
+        """
+        handlers_by_mode = self._resolved_mode_handlers()
+        last_expired: AuthExpiredError | None = None
+        last_missing: AuthMissingError | None = None
+        for mode in MODE_ORDER:
+            if mode not in handlers_by_mode:
+                continue
+            if not self.mode_available(mode):
+                continue
+            try:
+                return attempt(mode, handlers_by_mode[mode])
+            except _ModeUnavailable:
+                continue
+            except AuthExpiredError as exc:
+                last_expired = exc
+            except AuthMissingError as exc:
+                last_missing = exc
+        if last_expired is not None:
+            raise last_expired
+        if last_missing is not None:
+            raise last_missing
+        raise AuthMissingError(
+            f"{self.chain}: no available mode for this operation "
+            "(mode not declared, or credentials missing)"
+        )
 
     # -- stock queries -------------------------------------------------
 
@@ -204,23 +448,13 @@ class Adapter:
         across chains, slice to the global limit, and enrich only the
         winners via :meth:`enrich_stores`.
         """
-        hook: Callable | None = getattr(self.stock, "nearby_with_warnings", None)
-        if hook is not None:
-            kwargs: dict[str, Any] = {}
-            if _accepts(hook, "limit"):
-                kwargs["limit"] = limit
-            if _accepts(hook, "enrich"):
-                kwargs["enrich"] = enrich
-            stores, warnings = hook(latitude, longitude, **kwargs)
-            if limit is not None:
-                stores = sorted(
-                    stores,
-                    key=lambda s: s.get("distance_m")
-                    if isinstance(s.get("distance_m"), (int, float))
-                    else float("inf"),
-                )[:limit]
-            return stores, warnings
-        return _call_nearby_stock(self.stock, latitude, longitude, limit, enrich), []
+        def attempt(mode: Mode, handlers: dict[str, Callable | None]):
+            handler = handlers.get("nearby")
+            if handler is None:
+                raise _ModeUnavailable
+            return _run_nearby_handler(handler, latitude, longitude, limit, enrich)
+
+        return self._with_mode_fallback(attempt)
 
     def enrich_stores(
         self,
@@ -301,23 +535,48 @@ class Adapter:
                     f"{self.display_name}: using catalog coordinates for store lookup"
                 )
 
-        hook: Callable | None = getattr(self.stock, "store_with_warnings", None)
-        if hook is not None:
-            store, hook_warnings = hook(store_id, latitude, longitude)
-            return store, [*warnings, *hook_warnings]
+        # Default/missing-coordinates handling runs once, before the
+        # first plain (store_stock-shaped) handler -- but not before
+        # a legacy ``store_with_warnings`` hook, which historically
+        # received possibly-None coordinates and defaulted itself.
+        plain_state: dict[str, Any] = {}
 
-        if latitude is None or longitude is None:
-            if self.default_coordinates is not None:
-                latitude, longitude = self.default_coordinates
-                warnings.append(
-                    f"{self.display_name}: using default coordinates for store lookup"
-                )
-            elif self.requires_coordinates:
-                raise MissingCoordinatesError(
-                    f"{self.chain} store lookup needs --lat and --lng near the store"
-                )
-        store = self.stock.store_stock(store_id, latitude, longitude)
-        return store, warnings
+        def attempt(mode: Mode, handlers: dict[str, Callable | None]):
+            handler = handlers.get("store")
+            if handler is None:
+                raise _ModeUnavailable
+            if getattr(handler, "_duskdeal_store_hook_style", False):
+                latitude_eff, longitude_eff = latitude, longitude
+                coord_warnings: list[str] = []
+            else:
+                if "latitude" not in plain_state:
+                    latitude_eff, longitude_eff = latitude, longitude
+                    coord_warnings = []
+                    if latitude_eff is None or longitude_eff is None:
+                        if self.default_coordinates is not None:
+                            latitude_eff, longitude_eff = self.default_coordinates
+                            coord_warnings.append(
+                                f"{self.display_name}: using default coordinates "
+                                "for store lookup"
+                            )
+                        elif self.requires_coordinates:
+                            raise MissingCoordinatesError(
+                                f"{self.chain} store lookup needs --lat and --lng "
+                                "near the store"
+                            )
+                    plain_state["latitude"] = latitude_eff
+                    plain_state["longitude"] = longitude_eff
+                    plain_state["warnings"] = coord_warnings
+                latitude_eff = plain_state["latitude"]
+                longitude_eff = plain_state["longitude"]
+                coord_warnings = plain_state["warnings"]
+            result = handler(store_id, latitude_eff, longitude_eff)
+            if isinstance(result, tuple):  # store_with_warnings-style hooks
+                store, hook_warnings = result
+                return store, [*warnings, *coord_warnings, *list(hook_warnings or [])]
+            return result, [*warnings, *coord_warnings]
+
+        return self._with_mode_fallback(attempt)
 
     def search(
         self,
@@ -347,33 +606,45 @@ class Adapter:
         fetches unenriched summaries, filters by keyword, slices to
         ``limit``, and enriches only the survivors.
         """
-        hook: Callable | None = getattr(self.stock, "search_stores", None)
-        if hook is not None:
-            kwargs = {"limit": limit} if _accepts(hook, "limit") else {}
-            result = hook(keyword, latitude, longitude, **kwargs)
-            if isinstance(result, tuple):  # (stores, warnings) hooks
-                stores, warnings = result
-                return list(stores or []), list(warnings or [])
-            return list(result or []), list(getattr(result, "warnings", []) or [])
+        def attempt(mode: Mode, handlers: dict[str, Callable | None]):
+            hook = handlers.get("search")
+            if hook is not None:
+                kwargs = {"limit": limit} if _accepts(hook, "limit") else {}
+                result = hook(keyword, latitude, longitude, **kwargs)
+                if result is not _NO_SEARCH_HANDLER:
+                    if isinstance(result, tuple):  # (stores, warnings) hooks
+                        stores, warnings = result
+                        return list(stores or []), list(warnings or [])
+                    return list(result or []), list(
+                        getattr(result, "warnings", []) or []
+                    )
+                # Legacy direct handler reported no search hook:
+                # fall through to nearby filtering with this mode.
 
-        keyword_lower = keyword.lower()
-        result = []
-        for store in _call_nearby_stock(
-            self.stock, latitude, longitude, limit=None, enrich=False
-        ):
-            name = store.get("name") or ""
-            address = store.get("address") or ""
-            if keyword_lower in name.lower() or keyword_lower in address.lower():
-                result.append(store)
-        result.sort(
-            key=lambda s: s.get("distance_m")
-            if isinstance(s.get("distance_m"), (int, float))
-            else float("inf")
-        )
-        if limit is not None:
-            result = result[:limit]
-        self.enrich_stores(result, latitude, longitude)
-        return result, []
+            nearby_handler = handlers.get("nearby")
+            if nearby_handler is None:
+                raise _ModeUnavailable
+            keyword_lower = keyword.lower()
+            result = []
+            nearby_stores, _nearby_warnings = _run_nearby_handler(
+                nearby_handler, latitude, longitude, limit=None, enrich=False
+            )
+            for store in nearby_stores:
+                name = store.get("name") or ""
+                address = store.get("address") or ""
+                if keyword_lower in name.lower() or keyword_lower in address.lower():
+                    result.append(store)
+            result.sort(
+                key=lambda s: s.get("distance_m")
+                if isinstance(s.get("distance_m"), (int, float))
+                else float("inf")
+            )
+            if limit is not None:
+                result = result[:limit]
+            self.enrich_stores(result, latitude, longitude)
+            return result, []
+
+        return self._with_mode_fallback(attempt)
 
     # -- catalog (implemented online in the adapter's catalog.py)--------
 
@@ -447,4 +718,5 @@ def adapter_from_module(stock: ModuleType | Any, chain: str | None = None) -> Ad
             or getattr(stock, "STORE_REQUIRES_COORDINATES", False)
         ),
         default_coordinates=getattr(stock, "DEFAULT_COORDINATES", None),
+        mode_handlers=_normalize_mode_handlers(stock),
     )
