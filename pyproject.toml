@@ -11,6 +11,7 @@ dependencies = ["requests>=2.32"]
 
 [project.optional-dependencies]
 seven-eleven = ["cryptography>=42"]
+pxmart = ["cryptography>=42"]
 dev = ["pytest>=8"]
 
 [project.scripts]

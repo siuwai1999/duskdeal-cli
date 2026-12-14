@@ -90,6 +90,7 @@ details (auth, discounts, prices, caches, API notes) are documented there:
 |---|---|---|
 | 7-ELEVEN i珍食 | `seven-eleven-tw` | [adapters/seven_eleven_tw/](adapters/seven_eleven_tw/README.md) |
 | FamilyMart 友善食光 | `family-mart-tw` | [adapters/family_mart_tw/](adapters/family_mart_tw/README.md) |
+| PX Mart 全聯惜食地圖 | `pxmart-tw` | [adapters/pxmart_tw/](adapters/pxmart_tw/README.md) |
 | Adapter contract & adding a chain | — | [adapters/README.md](adapters/README.md) |
 
 ## Use with an AI agent

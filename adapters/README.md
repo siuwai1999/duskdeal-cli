@@ -9,7 +9,8 @@ adapters/
 ├── cache.py      # shared on-disk cache (see below)
 ├── http_client.py
 ├── seven_eleven_tw/   # see seven_eleven_tw/README.md
-└── family_mart_tw/    # see family_mart_tw/README.md
+├── family_mart_tw/    # see family_mart_tw/README.md
+└── pxmart_tw/         # see pxmart_tw/README.md
 ```
 
 `cli/` and `catalog/` dispatch stock/catalog through

@@ -106,7 +106,7 @@ def fake_adapter():
 
 def test_registry_discovers_existing_chains():
     registry.reset_registry()
-    assert registry.chain_ids() == ["family-mart-tw", "seven-eleven-tw"]
+    assert registry.chain_ids() == ["family-mart-tw", "pxmart-tw", "seven-eleven-tw"]
 
     family = registry.get("family-mart-tw")
     assert family.requires_coordinates is True
