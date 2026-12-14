@@ -623,6 +623,30 @@ def _post_token(path: str, body: dict, http, timeout: float, label: str) -> dict
     return payload
 
 
+# Upstream payload messages (HTTP 200 with ``isSuccess is False``) that
+# mean the supplied credentials themselves were rejected as expired /
+# invalid.  Only these classify a payload rejection as auth-expired;
+# any other rejection (e.g. a transient upstream outage) stays a plain
+# auth error so it is not misreported as expiry or silently fallen back.
+_AUTH_EXPIRED_MARKERS = (
+    "重新登入",
+    "未登入",
+    "尚未登入",
+    "已過期",
+    "逾期",
+    "expired",
+    "invalid token",
+    "unauthorized",
+)
+
+
+def _is_auth_expired_detail(detail: str | None) -> bool:
+    if not detail:
+        return False
+    lowered = detail.lower()
+    return any(marker in lowered for marker in _AUTH_EXPIRED_MARKERS)
+
+
 def _store_token_response(payload: dict, label: str, *, keep_refresh: bool) -> str:
     element = payload.get("element")
     detail = _error_detail(payload)
@@ -633,7 +657,12 @@ def _store_token_response(payload: dict, label: str, *, keep_refresh: bool) -> s
         or not element.get("AccessToken")
     ):
         suffix = f": {detail}" if detail else ""
-        raise SevenElevenAuthExpired(f"7-ELEVEN {label} failed{suffix}")
+        error_cls = (
+            SevenElevenAuthExpired
+            if _is_auth_expired_detail(detail)
+            else SevenElevenAuthError
+        )
+        raise error_cls(f"7-ELEVEN {label} failed{suffix}")
 
     access_token = element["AccessToken"]
     refresh_token = element.get("RefreshToken")

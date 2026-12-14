@@ -822,6 +822,22 @@ def _enrich_store_prices(stores: list[dict], http) -> None:
         pass
 
 
+def _auto_enrich_mode() -> str:
+    """Mode for ``enrich_stores`` when the caller passes none.
+
+    The generic ``Adapter.enrich_stores`` hook carries no mode, so
+    auto-select: login when local credentials are usable, otherwise
+    proxy when available (instead of paying a doomed login attempt
+    per store in proxy-only deployments).  Falls back to ``"login"``
+    when neither is available; enrichment is fail-soft either way.
+    """
+    if has_login_credentials():
+        return "login"
+    if proxy_available():
+        return "proxy"
+    return "login"
+
+
 def enrich_stores(
     stores: list[dict],
     latitude: float | None = None,
@@ -829,7 +845,7 @@ def enrich_stores(
     *,
     session: requests.Session | None = None,
     timeout: float = DEFAULT_TIMEOUT,
-    mode: str = "login",
+    mode: str | None = None,
 ) -> None:
     """Fill address/coords + prices on already-fetched summaries, in place.
 
@@ -837,9 +853,14 @@ def enrich_stores(
     merged and sliced first, then only the selected stores pay for the
     per-store ``GetStoreByAddress`` and freshfoods price lookups.
     Fail-soft like the inline enrichment it replaces.
+
+    ``mode=None`` (the generic Adapter hook) auto-selects via
+    :func:`_auto_enrich_mode`; explicit modes are used unchanged.
     """
     if not stores:
         return
+    if mode is None:
+        mode = _auto_enrich_mode()
     http = http_client(session)
     _fill_store_info(stores, latitude, longitude, http, timeout, mode=mode)
     _fill_store_products(stores, latitude, longitude, http, timeout, mode=mode)

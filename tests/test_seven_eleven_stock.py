@@ -88,6 +88,7 @@ class FakeHTTP:
         detail_statuses=None,
         nearby_statuses=None,
         refresh_statuses=None,
+        exchange_payload=None,
     ):
         self.posts = []  # (url, kwargs)
         self.gets = []  # (url, kwargs)
@@ -100,6 +101,7 @@ class FakeHTTP:
         self._detail_statuses = list(detail_statuses or [])
         self._nearby_statuses = list(nearby_statuses or [])
         self._refresh_statuses = list(refresh_statuses or [])
+        self._exchange_payload = exchange_payload
 
     def post(self, url, params=None, json=None, data=None, headers=None, timeout=None):
         self.posts.append(
@@ -123,6 +125,8 @@ class FakeHTTP:
         if "auth/exchange" in url:
             self.exchange_count += 1
             assert (json or {}).get("UniopenMemberToken")
+            if self._exchange_payload is not None:
+                return FakeResponse(self._exchange_payload)
             return FakeResponse(
                 {
                     "isSuccess": True,
@@ -1142,6 +1146,132 @@ def test_mode_proxy_non_json_raises_plain_error_without_fallback(monkeypatch):
 
     assert not isinstance(excinfo.value, (AuthMissingError, AuthExpiredError))
     assert len(calls) == 1
+
+
+def test_mode_enrich_stores_proxy_only_uses_proxy_transport(monkeypatch):
+    """Proxy-only deployment: enrich_stores (no explicit mode, as the
+    generic Adapter hook calls it) must enrich via the worker proxy,
+    not per-store doomed login attempts."""
+    _enable_proxy(monkeypatch)
+    assert stock.has_login_credentials() is False
+    assert stock.proxy_available() is True
+    calls: list[dict] = []
+    _fake_proxy(monkeypatch, calls, payload=DETAIL_PAYLOAD)
+    http = FakeHTTP()  # witness: login transport must stay untouched
+    store = {
+        "chain": "seven-eleven-tw",
+        "store_id": "254878",
+        "name": "一零一",
+        "address": "台北市信義路1號",
+        "latitude": 25.033,
+        "longitude": 121.565,
+        "distance_m": 0.0,
+        "total_qty": 2,
+        "categories": [{
+            "code": "166", "name": "三角飯糰", "qty": 2,
+            "subcategories": [
+                {"code": "166", "name": "三角飯糰", "qty": 2, "products": []}
+            ],
+        }],
+    }
+
+    stock.enrich_stores([store], 25.033, 121.565, session=http)
+
+    products = store["categories"][0]["subcategories"][0]["products"]
+    assert [p["name"] for p in products] == ["鮭魚飯糰"]
+    assert [c["url"] for c in calls] == [
+        "https://proxy.example.com/proxy/711/GetStoreDetail"
+    ]
+    assert http.posts == []
+    assert http.exchange_count == 0
+
+
+def test_mode_enrich_stores_with_login_credentials_uses_login(monkeypatch):
+    """Login-available deployment: enrich_stores keeps the direct
+    login transport (proxy mock must stay uncalled)."""
+    set_credentials(monkeypatch)
+    _enable_proxy(monkeypatch)
+    calls: list[dict] = []
+    _fake_proxy(monkeypatch, calls, payload=DETAIL_PAYLOAD)
+    http = FakeHTTP(detail_payload=DETAIL_PAYLOAD)
+    store = {
+        "chain": "seven-eleven-tw",
+        "store_id": "254878",
+        "name": "一零一",
+        "address": "台北市信義路1號",
+        "latitude": 25.033,
+        "longitude": 121.565,
+        "distance_m": 0.0,
+        "total_qty": 2,
+        "categories": [{
+            "code": "166", "name": "三角飯糰", "qty": 2,
+            "subcategories": [
+                {"code": "166", "name": "三角飯糰", "qty": 2, "products": []}
+            ],
+        }],
+    }
+
+    stock.enrich_stores([store], 25.033, 121.565, session=http)
+
+    products = store["categories"][0]["subcategories"][0]["products"]
+    assert [p["name"] for p in products] == ["鮭魚飯糰"]
+    assert calls == []
+    detail_posts = http.posts_to("GetStoreDetail")
+    assert len(detail_posts) == 1
+    assert detail_posts[0]["headers"]["Authorization"] == "Bearer access-1"
+
+
+def test_mode_exchange_auth_marker_rejection_is_expired(monkeypatch):
+    """HTTP-200 payload rejection carrying a known auth-failure
+    message classifies as expired (resolver may fall back)."""
+    monkeypatch.setenv("DUSKDEAL_711_UNIOPEN_MEMBER_TOKEN", "captured-mid-v")
+    http = FakeHTTP(exchange_payload={
+        "isSuccess": False, "message": "授權已過期，請重新登入",
+    })
+
+    with pytest.raises(AuthExpiredError, match="重新登入"):
+        auth.get_access_token(http)
+    assert http.exchange_count == 1
+
+
+def test_mode_resolver_falls_back_on_auth_marker_exchange_rejection(monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_711_UNIOPEN_MEMBER_TOKEN", "captured-mid-v")
+    _enable_proxy(monkeypatch)
+    http = FakeHTTP(
+        exchange_payload={"isSuccess": False, "message": "授權已過期，請重新登入"},
+        nearby_payload=NEARBY_PAYLOAD,
+    )
+    monkeypatch.setattr(stock, "http_client", lambda session=None: http)
+    calls: list[dict] = []
+    _fake_proxy(monkeypatch, calls)
+
+    adapter = adapter_from_module(stock)
+    stores, _warnings = adapter.nearby(25.033, 121.565, enrich=False)
+
+    assert stores[0]["store_id"] == "254878"
+    assert len(calls) == 1
+
+
+def test_mode_exchange_non_auth_rejection_is_plain_without_fallback(monkeypatch):
+    """HTTP-200 payload rejection with a non-auth message (e.g. an
+    upstream outage) is a plain error: no AuthExpired classification
+    and no resolver fallback to proxy."""
+    monkeypatch.setenv("DUSKDEAL_711_UNIOPEN_MEMBER_TOKEN", "captured-mid-v")
+    _enable_proxy(monkeypatch)
+    http = FakeHTTP(
+        exchange_payload={"isSuccess": False, "message": "系統忙碌，請稍後再試"},
+        nearby_payload=NEARBY_PAYLOAD,
+    )
+    monkeypatch.setattr(stock, "http_client", lambda session=None: http)
+    calls: list[dict] = []
+    _fake_proxy(monkeypatch, calls)
+
+    adapter = adapter_from_module(stock)
+    with pytest.raises(stock.SevenElevenError) as excinfo:
+        adapter.nearby(25.033, 121.565, enrich=False)
+
+    assert not isinstance(excinfo.value, (AuthMissingError, AuthExpiredError))
+    assert calls == []
 
 
 def test_distance_m_rounded_to_one_decimal():
