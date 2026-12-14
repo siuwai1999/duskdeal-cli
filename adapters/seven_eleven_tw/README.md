@@ -79,9 +79,14 @@ Modes (resolver order, fallback only on missing/expired auth):
 delegating to `auth.has_login_credentials()`) and `proxy_available()`
 (in `stock.py`, delegating to `auth.proxy_available()` /
 `auth.get_proxy_url()` — the single source of truth: env
-`DUSKDEAL_711_PROXY_URL`, then mall.env, then the empty
-`auth.SEVEN_ELEVEN_PROXY_URL` constant; no bundled default host)
-report each mode's availability.
+`DUSKDEAL_711_PROXY_URL` when present (even empty — empty disables,
+the opt-out), then mall.env, then the bundled
+`auth.SEVEN_ELEVEN_PROXY_URL` constant
+`https://duskdeal-711-proxy.siuwai.workers.dev`, so proxy mode works
+out of the box)
+report each mode's availability. Proxy is effectively first for
+download-and-go users with no local credentials; login mode is
+retained for users who opt out of the relay (`DUSKDEAL_711_PROXY_URL=""`).
 
 ### Login mode (local credentials, direct upstream)
 
@@ -119,8 +124,10 @@ endpoints — `GetNearbyStoreList`, `GetStoreDetail`,
 `GetStoreByAddress` — via `adapters/proxy_client.py`. The worker
 injects its own token, returns the upstream JSON unchanged, and never
 returns a token to the client; the caller sends only the shared proxy
-key (`DUSKDEAL_PROXY_KEY`, header `X-Duskdeal-Proxy-Key`). A worker
-401 surfaces as an error naming `DUSKDEAL_PROXY_KEY`; other proxy
+key (`X-Duskdeal-Proxy-Key` — env `DUSKDEAL_PROXY_KEY` when present,
+empty sends no header; otherwise the bundled default key). The worker
+URL is likewise a bundled default, so proxy mode works out of the box.
+A worker 401 surfaces as an error naming `DUSKDEAL_PROXY_KEY`; other proxy
 failures raise a plain `SevenElevenError` (no further fallback).
 Self-hosting: [`workers/711-proxy/README.md`](../../workers/711-proxy/README.md).
 
@@ -140,8 +147,8 @@ login-mode ones; real environment wins):
 | `DUSKDEAL_711_REFRESH_TOKEN` | previously issued RefreshToken (renewed directly) |
 | `DUSKDEAL_711_ACCESS_TOKEN` | still-valid AccessToken JWT |
 | `DUSKDEAL_711_LOCAL_SP_KEY` | SharedPreferences decoding key (a bundled default exists) |
-| `DUSKDEAL_711_PROXY_URL` | data-proxy worker base URL (no bundled default — set it to your deployed worker origin to enable proxy mode; env wins, then mall.env, then the empty `SEVEN_ELEVEN_PROXY_URL` constant in `auth.py`. Unset/`""` disables proxy mode) |
-| `DUSKDEAL_PROXY_KEY` | shared worker caller key (`X-Duskdeal-Proxy-Key`), required when the worker sets `PROXY_KEY` |
+| `DUSKDEAL_711_PROXY_URL` | data-proxy worker base URL (bundled default `https://duskdeal-711-proxy.siuwai.workers.dev` in `auth.SEVEN_ELEVEN_PROXY_URL` — proxy works out of the box; env present wins, then mall.env, then the bundled constant. Set to `""` to disable proxy mode / opt out of the relay) |
+| `DUSKDEAL_PROXY_KEY` | shared worker caller key (`X-Duskdeal-Proxy-Key`); a bundled default key ships in `proxy_client.py` (public client key; env overrides, `""` sends no key header), required when the worker sets `PROXY_KEY` |
 
 Also accepted as aliases: `UNIOPEN_MEMBER_TOKEN` (captured `mid_v`),
 `SEVEN_ELEVEN_REFRESH_TOKEN`, `SEVEN_ELEVEN_ACCESS_TOKEN`. The
@@ -154,11 +161,13 @@ Proxy mode does not use it.
 
 ## Your own credentials (optional)
 
-With a configured proxy worker (set `DUSKDEAL_711_PROXY_URL` to your
-deployed worker origin; there is no bundled default) you can skip
-setup entirely (proxy mode needs no local credentials). Set up your
-own credentials to use login mode instead — required if you do not
-configure / disable the proxy (`DUSKDEAL_711_PROXY_URL=""` or unset).
+With the bundled proxy defaults (worker URL + shared key ship in the
+CLI; `DUSKDEAL_711_PROXY_URL` / `DUSKDEAL_PROXY_KEY` override them) you
+can skip setup entirely (proxy mode needs no local credentials) —
+proxy-first for download-and-go users. Set up your own credentials to
+use login mode instead — required if you disable the proxy
+(`DUSKDEAL_711_PROXY_URL=""`, the relay opt-out; login is retained for
+users who don't want a third-party relay).
 Import MID/GID once — stable per account, stored in a
 gitignored `mall.env` (`~/.config/duskdeal/mall.env`, or `./mall.env`
 if it exists; loaded automatically, chmod 600):

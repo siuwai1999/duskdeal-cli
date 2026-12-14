@@ -83,9 +83,12 @@ Where the values come from:
   long-lived password: it lives only in the worker secret, and the
   worker returns only store JSON — never the token (or anything
   derived from it) to callers.
-- **`PROXY_KEY`** generation: `openssl rand -hex 32`. Every authorized
-  CLI gets the same value via `DUSKDEAL_PROXY_KEY`. Setting it is
-  mandatory in production; unset means "open proxy" (dev only).
+- **`PROXY_KEY`** generation: `openssl rand -hex 32`. The shipped CLI
+  bundles the same value as a public client key (`DEFAULT_PROXY_KEY`
+  in `adapters/proxy_client.py`; env `DUSKDEAL_PROXY_KEY` overrides,
+  `""` sends no header) — abuse control is the worker rate limiter,
+  and rotation requires a CLI release. Setting it is mandatory in
+  production; unset means "open proxy" (dev only).
 
 ## Rate limiting
 
@@ -159,8 +162,11 @@ curl -s $BASE/proxy/pxmart/store -H "X-Duskdeal-Proxy-Key: $DUSKDEAL_PROXY_KEY" 
   | python3 -c "import sys,json; d=json.load(sys.stdin); print(sorted(d), len(d['result']['store']))"
 ```
 
-Then point the CLI at this worker (there is no bundled per-chain proxy
-default — set the env var to your deployed worker origin):
+The shipped CLI bundles this worker's URL
+(`https://duskdeal-pxmart-proxy.siuwai.workers.dev`) and the shared
+proxy key as defaults, so proxy mode works out of the box with no env
+vars (proxy-first for download-and-go users). To point the CLI at a
+self-hosted deployment instead, override via env:
 
 ```bash
 export DUSKDEAL_PXMART_PROXY_URL=https://<your-pxmart-worker-origin>
@@ -168,8 +174,10 @@ export DUSKDEAL_PROXY_KEY=<the PROXY_KEY value>
 duskdeal nearby --lat <lat> --lng <lng> --chain pxmart-tw
 ```
 
-End users with a local PX Pay token keep using login mode regardless of
-the proxy.
+Setting `DUSKDEAL_PXMART_PROXY_URL=""` disables the proxy (explicit
+opt-out). End users with a local PX Pay token keep using login mode
+regardless of the proxy — login is retained for users who don't want
+a third-party relay.
 
 When both new workers are verified live and the CLI points at them, the
 old single `duskdeal-token-broker` worker can be removed
@@ -203,11 +211,12 @@ does not own).
   reaches them). Rotate immediately if the value was ever pasted
   anywhere — it does not expire on its own.
 - **Rotate `PROXY_KEY`:** generate a new value (`openssl rand -hex 32`),
-  `npx wrangler secret put PROXY_KEY` on **both** workers, and update
-  `DUSKDEAL_PROXY_KEY` for **every** authorized CLI in the same step.
-  The old key stops working the moment the secret changes; stale CLIs
-  get `401` (with an error naming `DUSKDEAL_PROXY_KEY`) until updated —
-  there is no grace period, so coordinate the rollout.
+  `npx wrangler secret put PROXY_KEY` on **both** workers, and ship a
+  CLI release with the new bundled `DEFAULT_PROXY_KEY` (users can
+  override meanwhile via `DUSKDEAL_PROXY_KEY`). The old key stops
+  working the moment the secret changes; stale CLIs get `401` (with an
+  error naming `DUSKDEAL_PROXY_KEY`) until updated — there is no grace
+  period, so coordinate the rollout.
 - **Abuse response:** tighten the binding limit, attach a custom
   domain + WAF rule, rotate `PROXY_KEY`, and/or rotate `PXMART_TOKEN`.
 - **Local dev:** `npx wrangler dev` with a local `.dev.vars` file

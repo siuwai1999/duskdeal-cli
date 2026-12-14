@@ -60,8 +60,8 @@ CHAIN = "seven-eleven-tw"
 DISPLAY_NAME = "7-ELEVEN"
 # No proxy URL constant here: the single source of truth is
 # ``auth.get_proxy_url()`` / ``auth.SEVEN_ELEVEN_PROXY_URL`` (env
-# ``DUSKDEAL_711_PROXY_URL``, then mall.env, then the auth constant,
-# which is empty — no bundled default host).
+# ``DUSKDEAL_711_PROXY_URL`` when present — empty disables — then
+# mall.env, then the bundled auth constant default).
 # Store lookup without coordinates falls back to Taipei City Hall
 # (see store_with_warnings below).
 DEFAULT_COORDINATES = (25.033, 121.565)

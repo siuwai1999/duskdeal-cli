@@ -13,10 +13,10 @@ uv tool install git+https://github.com/siuwai1999/duskdeal-cli
 ```
 
 No credentials needed for a first run: FamilyMart is direct, and
-7-ELEVEN can use a data-proxy worker when you set
-`DUSKDEAL_711_PROXY_URL` to your deployed worker origin (no bundled
-default), while PX Mart
-uses your local token unless you point it at a proxy worker (see
+7-ELEVEN and PX Mart work out of the box via bundled data-proxy worker
+defaults (worker URLs and the shared proxy key are bundled in the CLI;
+env vars override them, and setting a proxy env var to `""` disables
+that proxy for login-only use) (see
 [Auth modes & proxy env](#auth-modes--proxy-env) and
 [the 7-ELEVEN adapter](adapters/seven_eleven_tw/README.md#authentication)).
 The base install only needs `requests`; generating credentials locally
@@ -93,15 +93,20 @@ Each adapter declares how it gets data via `MODE_HANDLERS`; the resolver
 proxy`** and falls back to the next mode only on missing/expired auth
 (`AuthMissingError` / `AuthExpiredError`) — other errors keep the usual
 error/warning behavior and do not fall through. FamilyMart is direct
-only; 7-ELEVEN and PX Mart are login → proxy. Credentials/tokens never
+only; 7-ELEVEN and PX Mart are login → proxy, with bundled proxy
+defaults (both worker URLs and the shared proxy key) so a fresh
+download works via proxy out of the box — proxy-first for
+download-and-go users with no local credentials. Login mode is retained
+for users who opt out of the third-party relay (set the relevant proxy
+env var to `""`). Credentials/tokens never
 travel through the worker: the worker injects its own server-side
 credentials and returns upstream JSON unchanged.
 
 | Env var | Purpose |
 |---|---|
-| `DUSKDEAL_PROXY_KEY` | Shared worker caller key, sent as `X-Duskdeal-Proxy-Key` by `adapters/proxy_client.py`. Required when the worker's `PROXY_KEY` secret is set; a `401` from the worker surfaces as an error naming this variable (not an empty result). |
-| `DUSKDEAL_711_PROXY_URL` | 7-ELEVEN data-proxy worker base URL. No bundled default — set it to your deployed worker origin to enable proxy mode; unset/`""` disables proxy mode (login becomes the only mode). |
-| `DUSKDEAL_PXMART_PROXY_URL` | PX Mart data-proxy worker base URL (origin; the CLI appends `/proxy/pxmart/store`). No bundled default — unset means no proxy mode. |
+| `DUSKDEAL_PROXY_KEY` | Shared worker caller key, sent as `X-Duskdeal-Proxy-Key` by `adapters/proxy_client.py`. A bundled default key ships in the CLI (a public client key; abuse control is the worker rate limiter, rotation requires a CLI release), so proxy mode works out of the box. Set this env var to override it; set it to `""` to send no key header (opt out). A `401` from the worker surfaces as an error naming this variable (not an empty result). |
+| `DUSKDEAL_711_PROXY_URL` | 7-ELEVEN data-proxy worker base URL. Bundled default `https://duskdeal-711-proxy.siuwai.workers.dev` ships in the CLI, so proxy mode works out of the box; set this env var (or the mall.env setting) to override it, or set it to `""` to disable proxy mode (login becomes the only mode — for users who opt out of the relay). |
+| `DUSKDEAL_PXMART_PROXY_URL` | PX Mart data-proxy worker base URL (origin; the CLI appends `/proxy/pxmart/store`). Bundled default `https://duskdeal-pxmart-proxy.siuwai.workers.dev` ships in the CLI; set this env var to override it, or to `""` to disable proxy mode (login-only). |
 
 Worker deployment, secrets (`MALL_KEY`/`MID`/`GID`, `PXMART_TOKEN`,
 `PROXY_KEY`) and rotation steps are in the per-adapter worker READMEs:

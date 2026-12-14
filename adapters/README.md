@@ -76,14 +76,22 @@ Optional stock attributes/hooks:
 Current declarations: FamilyMart direct-only; 7-ELEVEN and PX Mart
 login + proxy. In proxy mode the stock module calls the worker via
 `adapters/proxy_client.py` (`proxy_get_json` / `proxy_post_json`),
-which sends the shared key from env `DUSKDEAL_PROXY_KEY` as
-`X-Duskdeal-Proxy-Key` and raises `AdapterError` on failure (a worker
-401 names `DUSKDEAL_PROXY_KEY`). The worker holds the upstream
-credentials and returns upstream JSON unchanged; no client token is
-ever sent. Per-chain proxy URL env vars: `DUSKDEAL_711_PROXY_URL`
-(7-ELEVEN, no bundled default — set it to your deployed worker
-origin; unset/`""` disables) and
-`DUSKDEAL_PXMART_PROXY_URL` (PX Mart, no bundled default).
+which sends the shared key as `X-Duskdeal-Proxy-Key` — from env
+`DUSKDEAL_PROXY_KEY` when present (empty → no key header, opt-out),
+else the bundled default key in `proxy_client.py` (a public client key;
+abuse control is the worker rate limiter, rotation requires a CLI
+release) — and raises `AdapterError` on failure (a worker 401 names
+`DUSKDEAL_PROXY_KEY`). The worker holds the upstream credentials and
+returns upstream JSON unchanged; no client token is ever sent.
+Per-chain proxy URLs are bundled by default so proxy mode works out of
+the box (proxy-first for download-and-go users with no local
+credentials; login is retained for users who opt out of the relay):
+`DUSKDEAL_711_PROXY_URL` (7-ELEVEN; env present — even empty,
+which disables — wins, then mall.env, then the bundled
+`https://duskdeal-711-proxy.siuwai.workers.dev`) and
+`DUSKDEAL_PXMART_PROXY_URL` (PX Mart; env present — even empty,
+which disables — wins, else the bundled
+`https://duskdeal-pxmart-proxy.siuwai.workers.dev`).
 
 Optional catalog contract (`catalog.py`), all fail-soft
 (`[]` / `None` on upstream failure):

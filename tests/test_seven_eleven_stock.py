@@ -43,9 +43,10 @@ def clean_credentials(monkeypatch, tmp_path):
     for var in _ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.delenv("DUSKDEAL_CREDENTIALS_FILE", raising=False)
-    # No bundled data-proxy default; patch the single source (auth
-    # constant) to empty for unit tests.  Proxy-mode tests opt in via
-    # DUSKDEAL_711_PROXY_URL.
+    # Bundled data-proxy default exists; patch the single source (auth
+    # constant) to empty for unit tests that assume no proxy.  Proxy-mode
+    # tests opt in via DUSKDEAL_711_PROXY_URL; bundled/opt-out coverage
+    # restores a non-empty constant explicitly.
     monkeypatch.setattr(auth, "SEVEN_ELEVEN_PROXY_URL", "", raising=False)
     # Isolate mall.env auto-loading from the developer's real files.
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -1104,6 +1105,22 @@ def test_mode_predicates_distinguish_login_and_proxy(monkeypatch):
 
     monkeypatch.setenv("DUSKDEAL_711_ACCESS_TOKEN", "captured-access")
     assert stock.has_login_credentials() is True
+
+
+def test_bundled_proxy_default_env_override_and_empty_opt_out(monkeypatch):
+    # Bundled default (patched to a sentinel here) applies with no env.
+    monkeypatch.setattr(auth, "SEVEN_ELEVEN_PROXY_URL", "https://bundled.example")
+    monkeypatch.delenv("DUSKDEAL_711_PROXY_URL", raising=False)
+    assert auth.get_proxy_url() == "https://bundled.example"
+    assert auth.proxy_available() is True
+    # Env overrides bundled.
+    monkeypatch.setenv("DUSKDEAL_711_PROXY_URL", "https://proxy.example.com/")
+    assert auth.get_proxy_url() == "https://proxy.example.com"
+    # Empty env is the explicit opt-out: proxy unavailable.
+    monkeypatch.setenv("DUSKDEAL_711_PROXY_URL", "")
+    assert auth.get_proxy_url() is None
+    assert auth.proxy_available() is False
+    assert stock.proxy_available() is False
 
 
 def test_post_live_login_transport_error_redacts_access_token(monkeypatch):

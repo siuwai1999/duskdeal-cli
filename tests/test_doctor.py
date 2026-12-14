@@ -12,7 +12,7 @@ from cli.main import build_parser
 
 
 def test_doctor_checks(capsys, monkeypatch):
-    # No bundled 711 proxy default: opt in via the single-source env var.
+    # Explicit env overrides the bundled 711 proxy default.
     monkeypatch.setenv("DUSKDEAL_711_PROXY_URL", "https://proxy.example.com")
     args = build_parser().parse_args(["doctor"])
     exit_code = args.func(args)

@@ -59,9 +59,10 @@ DISPLAY_NAME = "PX Mart"
 TOKEN_ENV_VAR = "DUSKDEAL_PXMART_TOKEN"
 TOKEN_FILE_ENV_VAR = "DUSKDEAL_PXMART_TOKEN_FILE"
 PROXY_URL_ENV_VAR = "DUSKDEAL_PXMART_PROXY_URL"
-# Private worker base URL, filled in by the owner at deploy time.  The
-# ``DUSKDEAL_PXMART_PROXY_URL`` env var (worker origin) wins when set.
-PX_MART_PROXY_URL = ""
+# Private worker base URL, bundled so proxy mode works out of the box.
+# The ``DUSKDEAL_PXMART_PROXY_URL`` env var wins when present (even
+# empty — empty disables the proxy, the explicit opt-out to login mode).
+PX_MART_PROXY_URL = "https://duskdeal-pxmart-proxy.siuwai.workers.dev"
 _PROXY_PATH = "/proxy/pxmart/store"
 
 _TAIPEI = ZoneInfo("Asia/Taipei")
@@ -150,7 +151,10 @@ def has_login_credentials() -> bool:
 
 
 def _proxy_url() -> str:
-    return (os.environ.get(PROXY_URL_ENV_VAR, "") or PX_MART_PROXY_URL or "").strip()
+    # Env-present-wins (even empty -> disabled), else bundled constant.
+    if PROXY_URL_ENV_VAR in os.environ:
+        return os.environ[PROXY_URL_ENV_VAR].strip()
+    return (PX_MART_PROXY_URL or "").strip()
 
 
 def _proxy_endpoint_url() -> str:

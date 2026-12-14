@@ -394,11 +394,20 @@ def test_non_auth_upstream_error_does_not_call_proxy(token_env, monkeypatch):
 
 
 def test_proxy_worker_401_mentions_proxy_key_env(monkeypatch):
-    from adapters.proxy_client import proxy_get_json, proxy_headers
+    from adapters.proxy_client import (
+        DEFAULT_PROXY_KEY,
+        proxy_get_json,
+        proxy_headers,
+    )
 
     monkeypatch.setenv("DUSKDEAL_PROXY_KEY", "proxy-secret")
     assert proxy_headers() == {"X-Duskdeal-Proxy-Key": "proxy-secret"}
+    # No env -> bundled default key is sent.
     monkeypatch.delenv("DUSKDEAL_PROXY_KEY", raising=False)
+    assert DEFAULT_PROXY_KEY
+    assert proxy_headers() == {"X-Duskdeal-Proxy-Key": DEFAULT_PROXY_KEY}
+    # Empty env is the explicit opt-out: no key header.
+    monkeypatch.setenv("DUSKDEAL_PROXY_KEY", "")
     assert proxy_headers() == {}
 
     session = FakeSession({"error": "unauthorized"}, status_code=401)
@@ -440,5 +449,14 @@ def test_auth_error_classes_and_mode_predicates(monkeypatch, tmp_path):
     monkeypatch.delenv("DUSKDEAL_PXMART_PROXY_URL", raising=False)
     monkeypatch.setattr(pxmart_stock, "PX_MART_PROXY_URL", "")
     assert pxmart_stock.proxy_available() is False
+    # Bundled default applies with no env present.
+    monkeypatch.setattr(pxmart_stock, "PX_MART_PROXY_URL", "https://bundled.example")
+    assert pxmart_stock.proxy_available() is True
+    assert pxmart_stock._proxy_url() == "https://bundled.example"
+    # Env overrides bundled; empty env is the explicit opt-out.
     monkeypatch.setenv("DUSKDEAL_PXMART_PROXY_URL", "https://worker.example")
     assert pxmart_stock.proxy_available() is True
+    assert pxmart_stock._proxy_url() == "https://worker.example"
+    monkeypatch.setenv("DUSKDEAL_PXMART_PROXY_URL", "")
+    assert pxmart_stock._proxy_url() == ""
+    assert pxmart_stock.proxy_available() is False

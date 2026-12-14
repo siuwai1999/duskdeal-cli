@@ -126,12 +126,13 @@ _ACCESS_TOKEN_ENV_VARS = (
 
 _LOCAL_SP_KEY_ENV_VARS = ("DUSKDEAL_711_LOCAL_SP_KEY",)
 
-# Private data-proxy worker base URL.  No bundled default (PXMart-style):
-# the deployed worker is not exposed on the default ``workers.dev`` host
-# (``workers_dev=false``), so a bundled host would be dead after
-# deployment.  Single source of truth is :func:`get_proxy_url` below:
-# ``DUSKDEAL_711_PROXY_URL`` env, then mall.env, then this constant.
-SEVEN_ELEVEN_PROXY_URL = ""
+# Private data-proxy worker base URL.  Bundled default so proxy mode
+# works out of the box for every downloaded client.  Single source of
+# truth is :func:`get_proxy_url` below: ``DUSKDEAL_711_PROXY_URL`` env
+# (present — even empty — wins, empty disables), then mall.env setting,
+# then this constant.  Login mode remains for users who opt out of the
+# relay by setting the env var empty.
+SEVEN_ELEVEN_PROXY_URL = "https://duskdeal-711-proxy.siuwai.workers.dev"
 _PROXY_URL_ENV_VAR = "DUSKDEAL_711_PROXY_URL"
 
 _TOKEN_QUERY_VALUE_RE = re.compile(r"(token=)[^&\s\"']+", re.IGNORECASE)
@@ -374,11 +375,11 @@ def mid_gid_from_prefs(xml_texts: dict[str, str]) -> tuple[str, str]:
 def get_proxy_url() -> str | None:
     """Data-proxy worker base URL (single source of truth).
 
-    Precedence: ``DUSKDEAL_711_PROXY_URL`` env var, then the mall.env
-    setting (via :func:`_setting`), then the
-    :data:`SEVEN_ELEVEN_PROXY_URL` constant (empty by default — there
-    is no bundled default host).  Setting the env var to an empty
-    string explicitly disables the proxy.
+    Precedence: ``DUSKDEAL_711_PROXY_URL`` env var when present (even
+    empty — empty disables the proxy, the explicit opt-out), then the
+    mall.env setting (via :func:`_setting`), then the bundled
+    :data:`SEVEN_ELEVEN_PROXY_URL` constant, so proxy mode works out
+    of the box.
     """
     if _PROXY_URL_ENV_VAR in os.environ:
         return os.environ[_PROXY_URL_ENV_VAR].strip().rstrip("/") or None

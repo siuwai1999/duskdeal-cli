@@ -111,9 +111,12 @@ Where the values come from:
   can call your proxy with a valid `PROXY_KEY` can query data as that
   member, so protect the key; rotating to another account's pair is
   just a secret update.
-- **`PROXY_KEY`** generation: `openssl rand -hex 32`. Every authorized
-  CLI gets the same value via `DUSKDEAL_PROXY_KEY`. Setting it is
-  mandatory in production; unset means "open proxy" (dev only).
+- **`PROXY_KEY`** generation: `openssl rand -hex 32`. The shipped CLI
+  bundles the same value as a public client key (`DEFAULT_PROXY_KEY`
+  in `adapters/proxy_client.py`; env `DUSKDEAL_PROXY_KEY` overrides,
+  `""` sends no header) — abuse control is the worker rate limiter,
+  and rotation requires a CLI release. Setting it is mandatory in
+  production; unset means "open proxy" (dev only).
 
 ## Rate limiting
 
@@ -191,8 +194,11 @@ curl -s -X POST $BASE/proxy/711/GetNearbyStoreList \
   | python3 -c "import sys,json; d=json.load(sys.stdin); print(sorted(d), d.get('isSuccess'))"
 ```
 
-Then point the CLI at this worker (there is no bundled per-chain proxy
-default — set the env var to your deployed worker origin):
+The shipped CLI bundles this worker's URL
+(`https://duskdeal-711-proxy.siuwai.workers.dev`) and the shared proxy
+key as defaults, so proxy mode works out of the box with no env vars
+(proxy-first for download-and-go users). To point the CLI at a
+self-hosted deployment instead, override via env:
 
 ```bash
 export DUSKDEAL_711_PROXY_URL=https://<your-711-worker-origin>
@@ -200,8 +206,10 @@ export DUSKDEAL_PROXY_KEY=<the PROXY_KEY value>
 duskdeal nearby --lat <lat> --lng <lng> --chain seven-eleven-tw
 ```
 
-End users with local credentials (`setup import`/`login`, env, or
-`mall.env`) keep using login mode regardless of the proxy.
+Setting `DUSKDEAL_711_PROXY_URL=""` disables the proxy (explicit
+opt-out). End users with local credentials (`setup import`/`login`,
+env, or `mall.env`) keep using login mode regardless of the proxy —
+login is retained for users who don't want a third-party relay.
 
 Once this worker is verified live and the CLI points at it, the old
 single `duskdeal-token-broker` worker can be removed Cloudflare-side
@@ -232,11 +240,12 @@ token/`mid_v`/URL).
   <NAME>` here, verify with the curls above, then release a CLI with
   the refreshed `_DEFAULT_MALL_KEY` if the key rotated.
 - **Rotate `PROXY_KEY`:** generate a new value (`openssl rand -hex 32`),
-  `npx wrangler secret put PROXY_KEY` on **both** workers, and update
-  `DUSKDEAL_PROXY_KEY` for **every** authorized CLI in the same step.
-  The old key stops working the moment the secret changes; stale CLIs
-  get `401` (with an error naming `DUSKDEAL_PROXY_KEY`) until updated —
-  there is no grace period, so coordinate the rollout.
+  `npx wrangler secret put PROXY_KEY` on **both** workers, and ship a
+  CLI release with the new bundled `DEFAULT_PROXY_KEY` (users can
+  override meanwhile via `DUSKDEAL_PROXY_KEY`). The old key stops
+  working the moment the secret changes; stale CLIs get `401` (with an
+  error naming `DUSKDEAL_PROXY_KEY`) until updated — there is no grace
+  period, so coordinate the rollout.
 - **Abuse response:** tighten the binding limit, attach a custom
   domain + WAF rule, rotate `PROXY_KEY`, and/or rotate the MID/GID
   pair. Worker-minted access tokens expire in ~10 minutes and never
