@@ -78,7 +78,9 @@ login + proxy. In proxy mode the stock module calls the worker via
 `adapters/proxy_client.py` (`proxy_get_json` / `proxy_post_json`),
 which sends the shared key as `X-Duskdeal-Proxy-Key` — from env
 `DUSKDEAL_PROXY_KEY` when present (empty → no key header, opt-out),
-else the bundled default key in `proxy_client.py` (a public client key;
+else the private proxy-env file (`~/.config/duskdeal/proxy.env`,
+`$DUSKDEAL_PROXY_KEY_FILE`, or `./proxy.env`, mirroring the per-chain
+token files), else the bundled default key in `proxy_client.py` (a public client key;
 abuse control is the worker rate limiter, rotation requires a CLI
 release) — and raises `AdapterError` on failure (a worker 401 names
 `DUSKDEAL_PROXY_KEY`). The worker holds the upstream credentials and

@@ -3,11 +3,13 @@
 No brand/chain knowledge lives here: callers pass a fully-formed
 worker URL and get back the worker's JSON (which forwards the
 upstream payload unchanged).  Access to the worker is guarded by a
-single shared key (env ``DUSKDEAL_PROXY_KEY`` when present — empty
-sends no key header, the explicit opt-out — else the bundled
-``DEFAULT_PROXY_KEY``, sent as ``X-Duskdeal-Proxy-Key``); the actual
-credentials for each upstream never leave the worker and are never
-present in these requests.
+single shared key, resolved env ``DUSKDEAL_PROXY_KEY`` when present
+(empty sends no key header, the explicit opt-out) > private env file
+(``~/.config/duskdeal/proxy.env``, ``$DUSKDEAL_PROXY_KEY_FILE``, or
+``./proxy.env`` — same convention as the per-chain token files) >
+bundled ``DEFAULT_PROXY_KEY``; sent as ``X-Duskdeal-Proxy-Key``. The
+actual credentials for each upstream never leave the worker and are
+never present in these requests.
 
 Failures (non-2xx status, non-JSON body, transport errors) raise
 :class:`adapters.base.AdapterError`.  A 401 from the worker almost
@@ -19,6 +21,7 @@ letting callers render an empty result.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import requests
 
@@ -26,6 +29,7 @@ from adapters.base import AdapterError
 from adapters.http_client import http_client
 
 PROXY_KEY_ENV_VAR = "DUSKDEAL_PROXY_KEY"
+PROXY_KEY_FILE_ENV_VAR = "DUSKDEAL_PROXY_KEY_FILE"
 PROXY_KEY_HEADER = "X-Duskdeal-Proxy-Key"
 # Bundled shared proxy key: a public client key (it ships in every
 # downloaded CLI).  Abuse control is the worker rate limiter; rotation
@@ -34,16 +38,51 @@ PROXY_KEY_HEADER = "X-Duskdeal-Proxy-Key"
 DEFAULT_PROXY_KEY = '07292b41ee64fc7fed37ab0b47bf0d52f3cbb3a9a0310f131e49a25d7158575a'
 
 
+def default_proxy_key_file() -> Path:
+    """Private proxy-key env file (``export KEY='value'`` lines)."""
+    explicit = os.environ.get(PROXY_KEY_FILE_ENV_VAR)
+    if explicit:
+        return Path(explicit).expanduser()
+    return Path.home() / ".config" / "duskdeal" / "proxy.env"
+
+
+def _key_from_file() -> str:
+    """Proxy key from the private env file(s), or "" when absent."""
+    for path in (default_proxy_key_file(), Path("proxy.env")):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].lstrip()
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key.strip() != PROXY_KEY_ENV_VAR:
+                continue
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            if value:
+                return value
+    return ""
+
+
 def proxy_headers() -> dict:
     """Headers for worker calls; includes the proxy key when configured.
 
-    Env present (even empty → no header) wins; otherwise the bundled
-    ``DEFAULT_PROXY_KEY`` is sent so proxy mode works out of the box.
+    Resolution: env present (even empty → no header, the explicit
+    opt-out) wins, then the private proxy-env file, else the bundled
+    ``DEFAULT_PROXY_KEY`` so proxy mode works out of the box.
     """
     if PROXY_KEY_ENV_VAR in os.environ:
         key = os.environ[PROXY_KEY_ENV_VAR].strip()
     else:
-        key = (DEFAULT_PROXY_KEY or "").strip()
+        key = _key_from_file().strip() or (DEFAULT_PROXY_KEY or "").strip()
     if key:
         return {PROXY_KEY_HEADER: key}
     return {}
