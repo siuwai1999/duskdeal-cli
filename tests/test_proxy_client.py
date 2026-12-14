@@ -1,6 +1,7 @@
 """Proxy key resolution: env > proxy.env file > bundled default."""
 
-from adapters.proxy_client import DEFAULT_PROXY_KEY, proxy_headers
+from adapters.base import AdapterError
+from adapters.proxy_client import DEFAULT_PROXY_KEY, proxy_get_json, proxy_headers
 
 
 def _isolate(monkeypatch, tmp_path):
@@ -49,3 +50,29 @@ def test_proxy_key_falls_back_to_bundled_default(monkeypatch, tmp_path):
     _isolate(monkeypatch, tmp_path)
     assert DEFAULT_PROXY_KEY
     assert proxy_headers() == {"X-Duskdeal-Proxy-Key": DEFAULT_PROXY_KEY}
+
+
+class _FakeResponse:
+    status_code = 502
+
+    def json(self):
+        return {"error": "upstream_non_json"}
+
+    def raise_for_status(self):
+        pass
+
+
+class _FakeSession:
+    def get(self, url, **kwargs):
+        return _FakeResponse()
+
+
+def test_worker_error_detail_surfaces_in_message(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    try:
+        proxy_get_json("https://worker.example/proxy/pxmart/store", session=_FakeSession())
+    except AdapterError as exc:
+        assert "502" in str(exc)
+        assert "upstream_non_json" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("expected AdapterError")

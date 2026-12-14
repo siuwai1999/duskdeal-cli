@@ -309,6 +309,20 @@ test("empty upstream body is retried once and then succeeds", async (t) => {
   assert.equal(calls, 2);
 });
 
+test("HTML login-page response becomes a clear 502, not passthrough", async (t) => {
+  const mock = installMockFetch({
+    pxmart: () =>
+      new Response("<!DOCTYPE html><html><head><title>登入全聯福利中心</title></head></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      }),
+  });
+  t.after(() => mock.restore());
+  const res = await worker.fetch(proxyRequest("/proxy/pxmart/store"), makeEnv());
+  assert.equal(res.status, 502);
+  assert.deepEqual(await res.json(), { error: "upstream_non_json" });
+});
+
 test("unknown routes return 404 (including 711 routes this worker does not own)", async (t) => {
   const mock = installMockFetch();
   t.after(() => mock.restore());

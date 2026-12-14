@@ -10,6 +10,12 @@ compatibility_date = "2025-01-01"
 # fail-closed TOKEN_LIMITER binding are the compensating controls.
 workers_dev = true
 
+# Pin execution near Taiwan (gcp:asia-east1 = Changhua): the PX Pay
+# upstream answers non-Taiwan egress locations with an HTML login
+# page instead of JSON, so placement is correctness, not latency.
+[placement]
+region = "gcp:asia-east1"
+
 # REQUIRED rate limiting (per Cloudflare location, approximate):
 # 60 proxy requests per IP per 60s. namespace_id must be unique within
 # the account — change it if other workers share counters.

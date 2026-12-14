@@ -101,13 +101,27 @@ def _status_from_text(exc) -> int | None:
     return int(head) if head.isdigit() and len(head) == 3 else None
 
 
-def _adapter_error_for_status(status: int) -> AdapterError:
+def _adapter_error_for_status(status: int, detail: str | None = None) -> AdapterError:
     if status == 401:
         return AdapterError(
             "proxy request failed: HTTP 401 (worker rejected the proxy key; "
             f"check the {PROXY_KEY_ENV_VAR} environment variable)"
         )
-    return AdapterError(f"proxy request failed: HTTP {status}")
+    suffix = f" ({detail})" if detail else ""
+    return AdapterError(f"proxy request failed: HTTP {status}{suffix}")
+
+
+def _error_detail(response) -> str | None:
+    """Worker JSON error code (``{"error": "..."}``) when present."""
+    try:
+        body = response.json()
+    except Exception:
+        return None
+    if isinstance(body, dict):
+        detail = body.get("error")
+        if isinstance(detail, str) and detail:
+            return detail
+    return None
 
 
 def _request_json(method: str, url, *, json_body=None, params=None, timeout=20, session=None):
@@ -138,7 +152,7 @@ def _request_json(method: str, url, *, json_body=None, params=None, timeout=20, 
 
     status = _status_of(response)
     if status is not None and status >= 400:
-        raise _adapter_error_for_status(status)
+        raise _adapter_error_for_status(status, _error_detail(response))
 
     try:
         response.raise_for_status()

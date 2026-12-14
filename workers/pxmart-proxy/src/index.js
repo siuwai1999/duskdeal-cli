@@ -143,6 +143,14 @@ async function handlePxmart(request, env) {
     text = await upstream.text();
     if (text.trim() !== "") break;
   }
+  // The upstream answers requests from non-Taiwan egress locations with
+  // an HTML login page (HTTP 200) instead of JSON. Placement pins this
+  // worker near Taiwan (see wrangler.toml), but if a request still lands
+  // elsewhere, surface a clear error code instead of passing HTML
+  // through to the CLI's JSON parser.
+  if (text.trim().startsWith("<")) {
+    return Response.json({ error: "upstream_non_json" }, { status: 502 });
+  }
   return passthroughWithBody(upstream, text);
 }
 
