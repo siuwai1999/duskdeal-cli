@@ -1,14 +1,19 @@
 # 7-ELEVEN Taiwan adapter (i珍食)
 
-Chain id: `seven-eleven-tw`. Live stock only, called directly against
-7-ELEVEN's official APIs — never through a third-party proxy, and with
-no static catalog fallback: without a live token source, queries fail
-with `upstream_error` rather than fabricating stock-free listings.
+Chain id: `seven-eleven-tw`. Live stock only, with two modes declared
+in `MODE_HANDLERS` (tried in order, falling back only when auth is
+missing/expired): **login** — direct against 7-ELEVEN's official APIs
+with a locally obtained token; **proxy** — whitelisted business-data
+requests to the private data-proxy worker, which injects its own
+token server-side and returns the upstream JSON unchanged (no client
+token ever reaches the worker). There is no static catalog fallback:
+without either mode, queries fail with `upstream_error` rather than
+fabricating stock-free listings.
 
 | File | Contents |
 |---|---|
-| `auth.py` | Token exchange/refresh/broker flow, `mall.env` loading, prefs decoding, web-login helpers |
-| `stock.py` | LoveFood nearby/detail stock queries (`CHAIN`, `DISPLAY_NAME = "7-ELEVEN"`, `DEFAULT_COORDINATES = (25.033, 121.565)` — Taipei City Hall) |
+| `auth.py` | Login-mode token exchange/refresh, `mall.env` loading, prefs decoding, web-login helpers, proxy URL resolution |
+| `stock.py` | LoveFood nearby/detail stock queries + `MODE_HANDLERS` (`login`/`proxy`) (`CHAIN`, `DISPLAY_NAME = "7-ELEVEN"`, `DEFAULT_COORDINATES = (25.033, 121.565)` — Taipei City Hall) |
 | `catalog.py` | Online store catalog + freshfoods prices, discount windows |
 
 ## Live stock
@@ -69,17 +74,28 @@ still shown; only the discounted price is `null`.
 
 ## Authentication
 
+Modes (resolver order, fallback only on missing/expired auth):
+**login**, then **proxy**. `has_login_credentials()` (in `stock.py`,
+delegating to `auth.has_login_credentials()`) and `proxy_available()`
+(in `stock.py`, from the configured proxy URL) report each mode's
+availability.
+
+### Login mode (local credentials, direct upstream)
+
 LoveFood needs a short-lived AccessToken (~10 min JWT). Tokens are
 minted by exchanging an encrypted member token (`mid_v`) at
 `POST /LoveFood/api/v1/auth/exchange` (`{"UniopenMemberToken": …}` →
 AccessToken + RefreshToken), business calls use
 `Authorization: Bearer` (also `?token=`), renewed via
-`POST /v1/auth/refresh`; one re-exchange is attempted if refresh fails.
+`POST /LoveFood/api/v1/auth/refresh`; one re-exchange is attempted
+if refresh fails. A present-but-expired/rejected token raises
+`SevenElevenAuthExpired`, which lets the resolver fall back to proxy.
 
 Token sources, in precedence order (first configured wins):
 
 1. `DUSKDEAL_711_ACCESS_TOKEN` — a still-valid AccessToken copied from
-   your own app traffic (expiry checked).
+   your own app traffic (expiry checked; expired → auth-expired,
+   falls back to proxy).
 2. **Local credentials** (environment or `mall.env`): a captured
    `mid_v`, a RefreshToken (`DUSKDEAL_711_REFRESH_TOKEN`), or mall
    credentials used to generate a fresh `mid_v` via AES-GCM exactly like
@@ -88,17 +104,31 @@ Token sources, in precedence order (first configured wins):
    IV = first 12 bytes; payload
    `{"MID_V":"","TimeStamp":"<Taipei now>","MID":…,"GID":…,"VCode":""}`,
    base64url without padding).
-3. **Token broker** (bundled default, maintainer-hosted): holds the mall
-   credentials + RefreshToken server-side, hands out only short-lived
-   access tokens. Set `DUSKDEAL_711_TOKEN_URL` to use another broker,
-   or `""` to disable the bundled default. Self-hosting:
-   [`worker/README.md`](../../worker/README.md).
 
 Account/password login cannot mint a LoveFood token: exchange accepts
 only the encrypted member token, never account/password fields.
 
-Credential environment variables (also read from `mall.env`; real
-environment wins):
+### Proxy mode (worker data proxy)
+
+When no login credentials are configured (or they expire), requests go
+to `{worker}/proxy/711/<endpoint>` for exactly three whitelisted
+endpoints — `GetNearbyStoreList`, `GetStoreDetail`,
+`GetStoreByAddress` — via `adapters/proxy_client.py`. The worker
+injects its own token, returns the upstream JSON unchanged, and never
+returns a token to the client; the caller sends only the shared proxy
+key (`DUSKDEAL_PROXY_KEY`, header `X-Duskdeal-Proxy-Key`). A worker
+401 surfaces as an error naming `DUSKDEAL_PROXY_KEY`; other proxy
+failures raise a plain `SevenElevenError` (no further fallback).
+Self-hosting: [`worker/README.md`](../../worker/README.md).
+
+> **Breaking change (0.4.0):** the worker's former `POST /token`
+> route is retired (404) with no dual-track — upgrade worker and CLI
+> together. An old CLI without local 7-ELEVEN credentials stops
+> working against the upgraded worker. `DUSKDEAL_711_TOKEN_URL` is no
+> longer read; use `DUSKDEAL_711_PROXY_URL` instead (below).
+
+Credential environment variables (also read from `mall.env` for the
+login-mode ones; real environment wins):
 
 | Variable | Meaning |
 |---|---|
@@ -107,7 +137,8 @@ environment wins):
 | `DUSKDEAL_711_REFRESH_TOKEN` | previously issued RefreshToken (renewed directly) |
 | `DUSKDEAL_711_ACCESS_TOKEN` | still-valid AccessToken JWT |
 | `DUSKDEAL_711_LOCAL_SP_KEY` | SharedPreferences decoding key (a bundled default exists) |
-| `DUSKDEAL_711_TOKEN_URL` | token broker URL (`""` disables the bundled default) |
+| `DUSKDEAL_711_PROXY_URL` | data-proxy worker base URL (env wins; bundled default `https://duskdeal-token-broker.siuwai.workers.dev` otherwise — the host name is legacy; it now serves only the data proxy. `""` disables proxy mode) |
+| `DUSKDEAL_PROXY_KEY` | shared worker caller key (`X-Duskdeal-Proxy-Key`), required when the worker sets `PROXY_KEY` |
 
 Also accepted as aliases: `UNIOPEN_MEMBER_TOKEN` (captured `mid_v`),
 `SEVEN_ELEVEN_REFRESH_TOKEN`, `SEVEN_ELEVEN_ACCESS_TOKEN`. The
@@ -116,12 +147,14 @@ credentials file itself can be redirected with
 
 Local credential generation needs the optional `cryptography`
 dependency: `uv tool install "duskdeal-cli[seven-eleven] @ git+https://github.com/siuwai1999/duskdeal-cli"`.
-The public-broker path never touches it.
+Proxy mode does not use it.
 
 ## Your own credentials (optional)
 
-With the public broker you can skip setup entirely. To use your own
-credentials, import MID/GID once — stable per account, stored in a
+With the bundled proxy worker you can skip setup entirely (proxy mode
+needs no local credentials). Set up your own credentials to use login
+mode instead — required if you disable the proxy
+(`DUSKDEAL_711_PROXY_URL=""`). Import MID/GID once — stable per account, stored in a
 gitignored `mall.env` (`~/.config/duskdeal/mall.env`, or `./mall.env`
 if it exists; loaded automatically, chmod 600):
 
@@ -138,7 +171,11 @@ if it exists; loaded automatically, chmod 600):
 > read via `getpass` and never stored.
 
 Check configuration any time (sources/lengths only, never values):
-`duskdeal setup show`.
+`duskdeal setup show`. As an intended retirement change in 0.4.0, its
+output no longer contains a `credentials.token_broker` entry; live
+readiness is the `live_ready` flag (login credentials or proxy
+available). `duskdeal doctor` similarly reports this chain as a
+`credentials:seven-eleven-tw` check summarizing mode availability.
 
 Refreshing the mall key: it is an app-wide constant bundled with the CLI
 (StringAdapter ordinal 15 in OPENPOINT 5.76.0's `libapp-core-utils.so`).
@@ -152,6 +189,6 @@ working with a new key.
 |---|---|
 | Freshfoods price index | 24h on disk (only complete fetches persisted) |
 | Store address/coordinates (by store number) | 30 days |
-| Access token (broker or local; file mode 600) | until token expiry |
+| Access token (login mode, local; file mode 600) | until token expiry |
 
 Shared cache mechanics: [../README.md](../README.md#shared-on-disk-cache).

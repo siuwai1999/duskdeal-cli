@@ -12,14 +12,17 @@ uv tool install git+https://github.com/siuwai1999/duskdeal-cli
 # pipx works too: pipx install git+https://github.com/siuwai1999/duskdeal-cli
 ```
 
-No credentials needed — 7-ELEVEN tokens come from a maintainer-hosted
-broker by default (see
+No credentials needed for a first run: FamilyMart is direct, and
+7-ELEVEN can use the bundled data-proxy worker by default, while PX Mart
+uses your local token unless you point it at a proxy worker (see
+[Auth modes & proxy env](#auth-modes--proxy-env) and
 [the 7-ELEVEN adapter](adapters/seven_eleven_tw/README.md#authentication)).
-The base install only needs `requests`; generating tokens from your own
-local 7-ELEVEN credentials additionally needs the optional extra:
+The base install only needs `requests`; generating credentials locally
+(7-ELEVEN member-token generation, PX Mart interactive login) additionally
+needs the optional extras:
 
 ```bash
-uv tool install "duskdeal-cli[seven-eleven] @ git+https://github.com/siuwai1999/duskdeal-cli"
+uv tool install "duskdeal-cli[seven-eleven,pxmart] @ git+https://github.com/siuwai1999/duskdeal-cli"
 ```
 
 ## Quick start
@@ -42,9 +45,9 @@ duskdeal search "信義"
 | `store <chain> <store_id>` | Stock at one store (item-level detail) |
 | `search "<keyword>"` | Stores by name/address keyword, nationwide directory |
 | `doctor [--live]` | Install health check |
-| `setup import/login/show` | 7-ELEVEN credential import & status — see [adapter docs](adapters/seven_eleven_tw/README.md#your-own-credentials-optional) |
+| `setup [--chain <id>] import/login/show` | Credential import & status, dispatched by `--chain` (default `seven-eleven-tw` keeps its historical `import`/`login`/`show`; `pxmart-tw` supports `login`) — see [adapter docs](adapters/seven_eleven_tw/README.md#your-own-credentials-optional) |
 
-Common flags: `--chain seven-eleven-tw|family-mart-tw|all` and `--limit N`
+Common flags: `--chain seven-eleven-tw|family-mart-tw|pxmart-tw|all` and `--limit N`
 on `nearby`/`search` (`--chain` defaults to `all`; `--limit` defaults to
 5 for `nearby` and 10 for `search`, with `--no-limit` for all stores;
 `store` takes the chain and store id positionally). Output is compact
@@ -80,6 +83,35 @@ and exits 2 (no success JSON on
 stdout), so scripts can tell "upstream down" from "no stock". Partial
 failures exit 0 with per-chain `warnings`. `--limit 0` returns empty
 without querying upstream.
+
+## Auth modes & proxy env
+
+Each adapter declares how it gets data via `MODE_HANDLERS`; the resolver
+(`adapters/base.py`) tries modes in fixed order **`direct > login >
+proxy`** and falls back to the next mode only on missing/expired auth
+(`AuthMissingError` / `AuthExpiredError`) — other errors keep the usual
+error/warning behavior and do not fall through. FamilyMart is direct
+only; 7-ELEVEN and PX Mart are login → proxy. Credentials/tokens never
+travel through the worker: the worker injects its own server-side
+credentials and returns upstream JSON unchanged.
+
+| Env var | Purpose |
+|---|---|
+| `DUSKDEAL_PROXY_KEY` | Shared worker caller key, sent as `X-Duskdeal-Proxy-Key` by `adapters/proxy_client.py`. Required when the worker's `PROXY_KEY` secret is set; a `401` from the worker surfaces as an error naming this variable (not an empty result). |
+| `DUSKDEAL_711_PROXY_URL` | 7-ELEVEN data-proxy worker base URL. Wins over the bundled default when set; `""` disables proxy mode (login becomes the only mode). |
+| `DUSKDEAL_PXMART_PROXY_URL` | PX Mart data-proxy worker base URL (origin; the CLI appends `/proxy/pxmart/store`). No bundled default — unset means no proxy mode. |
+
+Worker deployment, secrets (`MALL_KEY`/`MID`/`GID`, `PXMART_TOKEN`,
+`PROXY_KEY`) and rotation steps are in [`worker/README.md`](worker/README.md).
+
+> **Breaking change in 0.4.0:** the worker's former `POST /token`
+> route is retired (404) with no dual-track — worker and CLI must be
+> upgraded together. An old CLI without local 7-ELEVEN credentials can
+> no longer query 7-ELEVEN after the worker upgrade. Related intended
+> changes: `duskdeal doctor` now reports per-adapter
+> `credentials:<chain>` checks (currently `credentials:seven-eleven-tw`,
+> the only adapter with a `credential_status()` hook), and
+> `duskdeal setup show` no longer reports `credentials.token_broker`.
 
 ## Adapters
 
@@ -128,5 +160,5 @@ with an ensurepip error (common on Debian/Ubuntu), install `python3-venv`
 first, or create the venv with `--without-pip` and bootstrap pip via
 `get-pip.py`.
 
-See also: maintainer token-broker self-hosting in
-[`worker/README.md`](worker/README.md).
+See also: maintainer data-proxy worker self-hosting (the former token
+broker is retired in 0.4.0) in [`worker/README.md`](worker/README.md).

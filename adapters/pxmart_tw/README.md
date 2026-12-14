@@ -14,7 +14,9 @@
 
 本 adapter 的語意與其他連鎖一致：`goodsStock` 為 dict = 已查詢（總量可為 0），為 `null` = 未查詢（`total_qty`/`stock_source` 回 `null`，不猜 0）。
 
-## Authentication（需要自己的 App token）
+## Authentication（需要自己的 App token，或改走 worker 代理）
+
+模式優先序為 **login → proxy**（見 `MODE_HANDLERS`）：先用本機 token 直連上游；本機無 token（auth missing）或 token 失效（auth expired，上游 401／`查無會員`／`重新登入`）時，才在有設定 `DUSKDEAL_PXMART_PROXY_URL` 的前提下回退到 worker 資料代理。其他錯誤不回退。`has_login_credentials()` / `proxy_available()` 回報各模式可用性。
 
 端點只驗 `token` header（配 `PxPay/*` User-Agent；membercode/deviceid 不驗證）。Token 需為 **PX Pay 官方 App 的 token**（JWT iss 為 `<手機>|<時間戳>|APP`），取得方式二選一：
 
@@ -22,9 +24,11 @@
 
 ```bash
 pip install 'duskdeal-cli[pxmart]'   # 或 uv tool install 'duskdeal-cli[pxmart] @ ...'
-python -m adapters.pxmart_tw.auth login
+duskdeal setup --chain pxmart-tw login   # 等價：python -m adapters.pxmart_tw.auth login（支援 --force/--out）
 # 輸入手機號碼 → 密碼（不顯示、不儲存、不接受命令列引數）→ 簡訊 6 碼驗證 → 完成
 ```
+
+（`setup --chain pxmart-tw` 只支援 `login`；`show`/`import` 等未支援指令會回 `unsupported_command`、exit 2。）
 
 私有檔預設在 `~/.config/duskdeal/pxmart.env`（`--out` 可改路徑，`--force` 覆寫）。簡訊驗證碼有效時間約 2 分鐘，請收到後盡快輸入；同一支登入流程會先以 `checkMobile` 確認該號碼已是會員（未註冊請先在官方 App 註冊）。每次登入的每一步 request/response/錯誤（敏感欄位遮蔽，body 為加密後 wire 形式）都逐筆寫入同一個 log 檔（預設 `~/.local/state/duskdeal/pxmart-login.log`，`--log-file` 可改路徑），失敗時指令會印出該路徑，直接打開即可看是哪一步失敗。
 
@@ -41,7 +45,19 @@ export DUSKDEAL_PXMART_TOKEN='<your app token>'
 - token 無 `exp` claim；HAR 中 token 在逾 24 小時後實測仍有效，且在抓包設備登出、換設備重新登入後對本端點仍有效（主 App 會話則已失效），實際壽命未知。收到 `401` 時重新登入（互動登入或官方 App）換發新 token 即可。
 - 請勿分享 token、勿 commit HAR 或 env 檔。登出 App 不會撤銷本 token（已實測），視同長效憑證保管；從 shell 環境離開時清除變數。
 
-未設 token 時，`nearby`/`store`/`search` 對本連鎖回 upstream error（`--chain all` 時為 warning，整體仍 exit 0）；catalog 查詢 fail-soft 回空。
+未設本機 token 且未設 proxy 時，`nearby`/`store`/`search` 對本連鎖回 upstream error（`--chain all` 時為 warning，整體仍 exit 0）；catalog 查詢 fail-soft 回空。
+
+相關環境變數：`DUSKDEAL_PXMART_TOKEN`（本機 token）、`DUSKDEAL_PXMART_TOKEN_FILE`（私有 token 檔路徑，預設 `~/.config/duskdeal/pxmart.env`）、`DUSKDEAL_PXMART_PROXY_URL`（proxy 模式，見下）、`DUSKDEAL_PROXY_KEY`（worker 共用金鑰）。
+
+## Proxy 模式（worker 資料代理）
+
+設定 worker 網址（origin）後，本機無 token／token 失效即改走 `GET {DUSKDEAL_PXMART_PROXY_URL}/proxy/pxmart/store`（網址若已含 `/proxy/pxmart/store` 路徑則直接使用）。PX Mart **沒有內建預設 proxy 網址**（`PX_MART_PROXY_URL = ""`），未設此 env 即無 proxy 模式。worker 端持有伺服器端的 `PXMART_TOKEN`、只回傳上游原始 JSON；CLI 端會送上共用金鑰（env `DUSKDEAL_PROXY_KEY` → 標頭 `X-Duskdeal-Proxy-Key`，worker 未設定 `PROXY_KEY` 時才免帶）。worker 回 401 代表 `DUSKDEAL_PROXY_KEY` 錯誤／未設定，錯誤訊息會直接指出該 env 變數，不會回空結果。部署與輪替細節見 [`worker/README.md`](../../worker/README.md)。
+
+### Worker 用的 `PXMART_TOKEN` 設定與輪替（維運者）
+
+1. **取得**：以 worker 帳號在本機互動登入（`python -m adapters.pxmart_tw.auth login`）或從自己 App 流量複製 token（即本機的 `DUSKDEAL_PXMART_TOKEN` 值），與一般 CLI 使用者方式相同；web 登入 token 不可用。
+2. **設定**：`cd worker && npx wrangler secret put PXMART_TOKEN`，於 Wrangler 提示時貼上（勿貼進聊天／issue／git）。接著依 worker README 的「Verify after deploying」以 `X-Duskdeal-Proxy-Key` 呼叫 `/health` 與 `/proxy/pxmart/store` 驗證。
+3. **輪替**：重新登入／抓取新 token 後重複步驟 2 並重新驗證即可；token 不會主動到期、App 登出也不撤銷，若曾外洩請立即輪替。呼叫端（CLI）不受影響（token 永不離開 worker），僅需已設定 `DUSKDEAL_PXMART_PROXY_URL` 與正確的 `DUSKDEAL_PROXY_KEY`。
 
 ## Prices / discounts
 

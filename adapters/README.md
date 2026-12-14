@@ -4,19 +4,22 @@ Each convenience-store chain is one subpackage of `adapters/`:
 
 ```text
 adapters/
-├── base.py       # AdapterError + Adapter descriptor contract
+├── base.py       # AdapterError + Adapter descriptor contract (modes below)
 ├── registry.py   # auto-discovers adapters/*/stock.py by chain id
 ├── cache.py      # shared on-disk cache (see below)
 ├── http_client.py
+├── proxy_client.py   # shared worker data-proxy transport (proxy key env)
 ├── seven_eleven_tw/   # see seven_eleven_tw/README.md
 ├── family_mart_tw/    # see family_mart_tw/README.md
 └── pxmart_tw/         # see pxmart_tw/README.md
 ```
 
 `cli/` and `catalog/` dispatch stock/catalog through
-`adapters.registry` (the 7-ELEVEN-specific `setup`/`doctor` credential
-checks aside), so a chain is fully self-contained in its folder —
-adding one needs no edits elsewhere.
+`adapters.registry`; `setup`/`doctor` are likewise generic: setup
+routes by `--chain` to an optional `setup.py` hook (the default chain,
+7-ELEVEN, keeps its historical flow when it has no hook), and doctor
+asks each adapter's optional `credential_status()` hook. A chain is
+fully self-contained in its folder — adding one needs no edits elsewhere.
 Chain-specific details live in each folder's own `README.md`.
 
 ## Layout of one adapter
@@ -55,6 +58,31 @@ Optional stock attributes/hooks:
   fields on fetched summaries in place (second phase of two-stage nearby).
 - `nearby_with_warnings(lat, lng)` / `store_with_warnings(store_id, lat, lng)` —
   encapsulate chain-specific policy, returning `(result, warnings)`.
+- `MODE_HANDLERS` — `{mode: {"nearby": fn, "store": fn, "search": fn|None}}`
+  declaring how each mode serves each operation (signatures match
+  `nearby_stock` / `store_stock` / `search_stores`). Modes are tried in
+  fixed order `MODE_ORDER = (direct, login, proxy)` by
+  `Adapter.nearby/store_detail/search_with_warnings`; only
+  `AuthMissingError` / `AuthExpiredError` (from `adapters.base`) fall
+  through to the next mode — any other error stops and keeps the
+  existing error/warning behavior. Absent `MODE_HANDLERS` = legacy
+  single direct mode composed from the hooks above, so old adapters
+  and test fakes keep working unchanged.
+- `has_login_credentials()` / `proxy_available()` — optional predicates
+  the resolver consults before trying login/proxy (absent = assumed
+  available); `credential_status()` — optional status hook for
+  `doctor` (absent = doctor skips the adapter's offline check).
+
+Current declarations: FamilyMart direct-only; 7-ELEVEN and PX Mart
+login + proxy. In proxy mode the stock module calls the worker via
+`adapters/proxy_client.py` (`proxy_get_json` / `proxy_post_json`),
+which sends the shared key from env `DUSKDEAL_PROXY_KEY` as
+`X-Duskdeal-Proxy-Key` and raises `AdapterError` on failure (a worker
+401 names `DUSKDEAL_PROXY_KEY`). The worker holds the upstream
+credentials and returns upstream JSON unchanged; no client token is
+ever sent. Per-chain proxy URL env vars: `DUSKDEAL_711_PROXY_URL`
+(7-ELEVEN, bundled default, `""` disables) and
+`DUSKDEAL_PXMART_PROXY_URL` (PX Mart, no bundled default).
 
 Optional catalog contract (`catalog.py`), all fail-soft
 (`[]` / `None` on upstream failure):
@@ -65,6 +93,38 @@ Optional catalog contract (`catalog.py`), all fail-soft
   `discounted_price` / `picture_url` on stock products in place via
   direct upstream lookups.
 - `format_catalog_product(raw)` — raw upstream item → output shape.
+
+## Setup hook contract (`adapters/<name>/setup.py`, optional)
+
+`duskdeal setup --chain <id> <command>` (default chain
+`seven-eleven-tw`) loads `adapters/<chain>/setup.py` when present and
+calls `run_setup(command, args)`. Return-value contract is **bool |
+int** (enforced by `cli/setup_cmd.py:_hook_exit_code`):
+
+- `False` or `None` — not handled; the dispatcher may fall through
+  (default chain only, to its historical `import`/`login`/`show`
+  implementations) or report `unsupported_command`.
+- `True` — handled, exit code 0 (success only).
+- any `int` — handled, and that int is the process exit code.
+
+**A hook that handled a command but failed MUST return a nonzero int,
+never `False`** — `False` is reserved exclusively for "not handled",
+and a bool alone cannot express handled-but-failed. (PX Mart's hook
+forwards `auth.run_login`'s exit code verbatim for exactly this
+reason; its `show`/`import` commands return `False` →
+`unsupported_command`, exit 2.) Chains without a setup module are an
+error for non-default chains, never a silent fall-back to 7-ELEVEN.
+
+## Doctor credential checks
+
+`duskdeal doctor` emits one `credentials:<chain>` check per adapter
+that defines a `credential_status()` hook (currently only
+`credentials:seven-eleven-tw`); the detail summarizes mode
+availability (`direct: …, login: …, proxy: …`) plus the hook's own
+detail text. Adapters without the hook are skipped offline (`--live`
+still probes them). Note `duskdeal setup show` (7-ELEVEN) no longer
+reports `credentials.token_broker` — that source was retired with the
+worker token route in 0.4.0 (intended change).
 
 ## Shared on-disk cache
 
@@ -79,8 +139,11 @@ README; geocoding results (`cli/geocode.py`) are cached 90 days.
 ## Adding a new chain
 
 1. Create `adapters/<name>/stock.py` implementing the required contract
-   above (see an existing adapter for a worked example).
-2. Optionally add `adapters/<name>/catalog.py` for online catalog/prices.
+   above, declaring `MODE_HANDLERS` when the chain needs more than
+   direct mode (see an existing adapter for a worked example).
+2. Optionally add `adapters/<name>/catalog.py` for online catalog/prices,
+   and `adapters/<name>/setup.py` (+ `credential_status()` in
+   `stock.py`) when the chain needs credential setup/status.
 3. Add `adapters/<name>/README.md` documenting the chain.
 
 The new chain immediately appears in `--chain` choices for
