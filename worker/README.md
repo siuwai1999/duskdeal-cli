@@ -1,40 +1,74 @@
-# duskdeal token broker (self-hosting guide)
+# duskdeal data proxy worker (self-hosting guide)
 
-The broker is a tiny Cloudflare Worker that holds the LoveFood mall
-credentials server-side and hands out short-lived (~10 minute) access
-tokens to `duskdeal-cli`. This is the same model Friendly-Cat uses for
-its website (their worker additionally gates browsers behind a
-Turnstile check; a CLI cannot solve a browser captcha, so this broker
-relies on short token lifetime + rate limiting instead).
+This Cloudflare Worker holds the upstream credentials server-side and
+forwards whitelisted business-data requests, returning the upstream
+JSON unchanged. It replaces the former token broker: **`POST /token`
+is retired (404)** — no access token ever leaves the worker. The 711
+token exchange/refresh logic survives only to mint and cache the
+worker's own LoveFood access token for injection into proxied calls.
 
 ```text
-duskdeal-cli ──POST /token──▶ this Worker ──exchange/refresh──▶ lovefood.openpoint.com.tw
-     │                              │  secrets: MALL_KEY, MID, GID    ▲
-     └──────── business APIs (Bearer) ────────────────────────────────┘
+duskdeal-cli ──GET  /proxy/pxmart/store──────────────▶ this Worker ──▶ alb.pxpay.com.tw (PxPay token header)
+             ──POST /proxy/711/<endpoint>────────────▶                ──▶ lovefood.openpoint.com.tw (worker token injected)
+             ◀──────────────── upstream JSON, unchanged ──────────────┘
 ```
 
-The RefreshToken **never leaves the worker**. Business data always flows
-directly between the CLI and LoveFood; only token minting is centralized.
+> **Breaking change:** worker and CLI must be upgraded together. Old
+> CLIs that called `POST /token` get `404` and (without local 7-ELEVEN
+> credentials) can no longer query 711. Release notes must say so.
 
 ## Endpoints
 
-| Route | Method | Description |
-|---|---|---|
-| `/token` | POST | Returns `{access_token, expires_at, token_type}`. Mints via `mid_v` exchange on cache miss, renews via the stored RefreshToken when the cached access token expires. |
-| `/health` | GET | `{ok: true}` |
+| Route | Method | Auth | Description |
+|---|---|---|---|
+| `/health` | GET | none | `{ok: true}` |
+| `/proxy/pxmart/store` | GET | proxy key | Calls `https://alb.pxpay.com.tw/px-foodmap/app/store` with the server-side `PXMART_TOKEN` (`token` header, `User-Agent: PxPay/8.1.5`); returns the upstream status and body unchanged. The whole nationwide store list — no filtering. |
+| `/proxy/711/GetNearbyStoreList` | POST | proxy key | Forwards the JSON body to the same LoveFood endpoint with the worker's token injected; returns upstream JSON unchanged. |
+| `/proxy/711/GetStoreDetail` | POST | proxy key | As above. |
+| `/proxy/711/GetStoreByAddress` | POST | proxy key | As above; the only caller query parameter forwarded is `keyword` (plus the worker's own `token`). |
+| `/proxy/711/<anything else>` | POST | proxy key | `404` — the 711 surface is exactly those three endpoints. |
+| `/token` | any | — | `404` (retired; no token is ever returned). |
 
-## Obtaining the three values
+Security properties, enforced by the worker itself:
 
-The worker needs `MALL_KEY`, `MID` and `GID` (as Cloudflare secrets).
-They have different lifetimes and sources — please note the distinction:
+- **Caller key:** when the `PROXY_KEY` secret is set, every `/proxy/*`
+  route requires a matching `X-Duskdeal-Proxy-Key` header (mismatch or
+  missing → `401 {error}`); `/health` never requires it. When
+  `PROXY_KEY` is unset the proxy routes are open — **local development
+  only, never deploy that way**. One shared key for all chains.
+- **No client tokens:** 711 requests are rebuilt server-side — the
+  caller's query string, `Authorization` header and any `token` body
+  field are discarded; only the JSON body (minus `token`) and, for
+  `GetStoreByAddress`, the `keyword` parameter are forwarded, with the
+  worker-minted token added as the `token` query parameter and
+  `Authorization: Bearer …` header.
+- **Rate limiting:** every proxy route passes through the
+  `TOKEN_LIMITER` ratelimits binding (`429` when exceeded). The
+  binding is a deployment requirement — see `wrangler.toml`.
+- **No credential logging:** the worker logs nothing; keep it that way
+  (in particular, never log request URLs or headers — the injected 711
+  token travels in the upstream query string).
+
+## Secrets
+
+| Secret | Purpose |
+|---|---|
+| `MALL_KEY` | LoveFood mall AES key (app-wide constant, per OPENPOINT version) |
+| `MID` / `GID` | The worker's own OPENPOINT member identifiers; used to mint/cache the worker's 711 access token |
+| `PXMART_TOKEN` | Long-lived PX Pay app token for the PX Mart store route (no expiry; treat like a password) |
+| `PROXY_KEY` | Shared caller key; clients send it as `X-Duskdeal-Proxy-Key` (CLI env `DUSKDEAL_PROXY_KEY`) |
+
+`PROXY_KEY` generation: `openssl rand -hex 32`. Every authorized CLI
+gets the same value via `DUSKDEAL_PROXY_KEY`. Setting it is mandatory
+in production; unset means "open proxy" (dev only).
 
 ### `MALL_KEY` — app-wide constant (maintainer refreshes per app version)
 
 An AES key string embedded in the OPENPOINT Android app
 (`tw.net.pic.m.openpoint`, in the native `StringAdapter` table inside
 `libapp-core-utils.so`, ordinal 15). Every install of the same app
-version shares it; the CLI bundles it as `_DEFAULT_MALL_KEY` and the
-broker uses the same value as a secret.
+version shares it; the CLI bundles it as `_DEFAULT_MALL_KEY` and this
+worker uses the same value as a secret.
 
 Refresh procedure (maintainer, once per app update):
 
@@ -66,15 +100,15 @@ re-derive from a fresh decompile of `oa.pb` before patching.
 > this extraction when OPENPOINT ships a new native library and token
 > generation starts failing with decryption/expired errors.
 
-### `MID` / `GID` — the maintainer's own member identifiers
+### `MID` / `GID` — the worker account's own member identifiers
 
-Unlike the mall key, these are **per-account**: the broker acts as the
-maintainer's own OPENPOINT member toward LoveFood (exactly what
-Friendly-Cat's worker does for its visitors). Use a dedicated account
-if you care about separation; anyone who can call your broker can mint
-tokens as that member, so protect the endpoint (rate limiting below)
-and be aware the upstream may rate-limit/ban an abused pair — rotating
-to another account's pair is just a secret update.
+Unlike the mall key, these are **per-account**: the worker acts as its
+own OPENPOINT member toward LoveFood, minting its own short-lived
+(~10 minute) access tokens server-side. Use a dedicated account if you
+care about separation; anyone who can call your proxy with a valid
+`PROXY_KEY` can query data as that member, so protect the key and be
+aware the upstream may rate-limit/ban an abused pair — rotating to
+another account's pair is just a secret update.
 
 Obtain your own pair once, locally, via any of the CLI's import paths
 (no value should ever be pasted into chat, issues, or git):
@@ -93,47 +127,88 @@ duskdeal setup import --mid '<MID>' --gid '<GID>'
 ```
 
 This writes your local `mall.env` containing all three values — the
-source for the secrets below. (`setup login` alone is **not**
+source for the secrets above. (`setup login` alone is **not**
 sufficient: web account pages expose GID but never MID.)
+
+### `PXMART_TOKEN` — PX Pay app token (long-lived)
+
+The PX Mart store endpoint requires the PX Pay *app* token (the
+`token` header issued to the native app). Obtain the worker account's
+own token the same way CLI users do — interactively via
+`python -m adapters.pxmart_tw.auth login`, or copied from your own PX
+Pay app traffic (`DUSKDEAL_PXMART_TOKEN` in your local env/`pxmart.env`
+is exactly this value). Web-login tokens (`loginJWTtoken`) are **not**
+accepted by this endpoint. The token has no `exp` and is not revoked
+by logout, so treat it as a long-lived password: it lives only in the
+worker secret, and the worker returns only store JSON — never the
+token (or anything derived from it) to callers.
 
 ## Deploy
 
 Prerequisites: a Cloudflare account, Node.js 20+, and Wrangler
 (`npx wrangler@4 …` works without a global install).
 
+**Deployment checklist — do not deploy unless every item holds:**
+
+1. All five secrets are set (below), including `PROXY_KEY`.
+2. The `TOKEN_LIMITER` `[[ratelimits]]` binding is present in
+   `wrangler.toml` and provisioned on the account (see "Rate limiting"
+   below — if the account's plan cannot provision it, stop here).
+3. `workers_dev = false` is set **and** a custom domain is attached to
+   the worker (Dashboard → Workers & Pages → this worker → Settings →
+   Domains & Routes). Without a custom domain the worker has no
+   public URL; the default `*.workers.dev` host must not be used.
+
 ```bash
 cd worker
 
-# Secrets — values are read from your local mall.env; type/paste them
-# only into Wrangler's own prompt on your machine, never into chat:
+# Secrets — values are read from your local credential files; type/paste
+# them only into Wrangler's own prompt on your machine, never into chat:
 npx wrangler secret put MALL_KEY
 npx wrangler secret put MID
 npx wrangler secret put GID
+npx wrangler secret put PXMART_TOKEN
+npx wrangler secret put PROXY_KEY   # openssl rand -hex 32
 
 npx wrangler deploy
-# -> https://duskdeal-token-broker.<your-subdomain>.workers.dev
 ```
 
-Verify (print only keys/status, not the token itself):
+### Verify after deploying
+
+Print only keys/status — never response bodies that could contain
+anything credential-adjacent, and never the secrets themselves:
 
 ```bash
-curl -s https://<your-broker>/health
-curl -s -X POST https://<your-broker>/token -H 'Content-Type: application/json' -d '{}' \
-  | python3 -c "import sys,json; d=json.load(sys.stdin); print(sorted(d), bool(d.get('access_token')))"
+BASE=https://<your-custom-domain>
+
+curl -s $BASE/health                                   # {"ok":true}
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $BASE/token -d '{}'   # 404 (retired)
+curl -s -o /dev/null -w '%{http_code}\n' $BASE/proxy/pxmart/store      # 401 (no key)
+
+# PX Mart (expect code 0 and a store list):
+curl -s $BASE/proxy/pxmart/store -H "X-Duskdeal-Proxy-Key: $DUSKDEAL_PROXY_KEY" \
+  | python3 -c "import sys,json; d=json.load(sys.stdin); print(sorted(d), len(d['result']['store']))"
+
+# 7-ELEVEN nearby (expect isSuccess true):
+curl -s -X POST $BASE/proxy/711/GetNearbyStoreList \
+  -H "X-Duskdeal-Proxy-Key: $DUSKDEAL_PROXY_KEY" -H 'Content-Type: application/json' \
+  -d '{"CurrentLocation":{"Latitude":25.033,"Longitude":121.565},"SearchLocation":{"Latitude":25.033,"Longitude":121.565}}' \
+  | python3 -c "import sys,json; d=json.load(sys.stdin); print(sorted(d), d.get('isSuccess'))"
 ```
 
-Then point the CLI at it and release:
+Then point the CLI at this worker (self-hosting needs no code change;
+bundled per-chain defaults exist only for the maintainer's own
+deployment):
 
-1. Set `_DEFAULT_TOKEN_BROKER_URL` in
-   `adapters/seven_eleven_tw/auth.py` to the deployed URL.
-2. Run the test suite (`pytest -q`) and a zero-config smoke test from a
-   directory/HOME without `mall.env`:
-   `duskdeal nearby --lat <lat> --lng <lng> --chain seven-eleven-tw`
-   (expect `stock_source: "live"`, no warnings).
+```bash
+export DUSKDEAL_711_PROXY_URL=https://<your-custom-domain>
+export DUSKDEAL_PXMART_PROXY_URL=https://<your-custom-domain>
+export DUSKDEAL_PROXY_KEY=<the PROXY_KEY value>
+duskdeal nearby --lat <lat> --lng <lng> --chain seven-eleven-tw
+```
 
-End users overriding with `DUSKDEAL_711_TOKEN_URL` (or local
-credentials in env/`mall.env`, which always take precedence) are
-unaffected.
+End users with local credentials (`setup import`/`login`, env, or
+`mall.env`) keep using login mode regardless of the proxy.
 
 ## Rate limiting
 
@@ -150,14 +225,33 @@ limit = 60
 period = 60             # only 10 or 60 allowed
 ```
 
-The worker calls `env.TOKEN_LIMITER.limit({ key: ip })` before minting
-and returns 429 when exceeded; an in-isolate limiter remains as a
-fallback when the binding is absent. Counting is per Cloudflare
-location and approximate — a best-effort guard, not a hard cap. Adjust
-`limit`/`period` in `wrangler.toml` and redeploy to taste. For a hard
-edge limit, attach a custom domain to the worker and add a zone-level
-rule (Dashboard → your zone → Security → WAF → Rate limiting rules:
-path contains `/token`, client-IP based, e.g. 60/60s → Block).
+The worker calls `env.TOKEN_LIMITER.limit({ key: ip })` on every proxy
+route before doing any upstream work and returns `429` when exceeded;
+an in-isolate limiter remains as a fallback for local `wrangler dev`
+only. Counting is per Cloudflare location and approximate — a
+best-effort guard, not a hard cap. **The binding is required for
+deployment:** if it is missing from `wrangler.toml` or failed to
+provision, do not deploy (a paid plan may be needed for the binding;
+without it the routes would run on the per-isolate fallback alone).
+Adjust `limit`/`period` and redeploy to taste. For a hard edge limit,
+attach the custom domain and add a zone-level rule (Dashboard → your
+zone → Security → WAF → Rate limiting rules: path contains `/proxy/`,
+client-IP based, e.g. 60/60s → Block).
+
+> If the account/plan cannot provision the ratelimits binding, stop —
+> do not deploy without it.
+
+## Tests
+
+```bash
+node --test worker/test/proxy.test.mjs
+```
+
+`worker/test/proxy.test.mjs` (node:test, mocked `fetch`) covers the
+endpoint whitelist, proxy-key allow/deny, the rate-limit binding,
+client-token stripping and worker-token injection for 711, the PX
+Mart server-token header, `/token` retirement, and upstream
+status/body passthrough.
 
 ## Operations
 
@@ -167,11 +261,27 @@ path contains `/token`, client-IP based, e.g. 60/60s → Block).
   (MID/GID in users' local `mall.env` keep working when only the key
   rotates — key and pair must simply match upstream's current
   expectations; if exchange starts failing, update both).
+- **Rotate `PXMART_TOKEN`:** log in again as the worker account
+  (`python -m adapters.pxmart_tw.auth login`, or capture a fresh app
+  token), `npx wrangler secret put PXMART_TOKEN`, and re-run the PX
+  Mart verification curl above. Callers are unaffected (the token
+  never reaches them). Rotate immediately if the value was ever pasted
+  anywhere — it does not expire on its own.
+- **Rotate `PROXY_KEY`:** generate a new value (`openssl rand -hex 32`),
+  `npx wrangler secret put PROXY_KEY`, and update `DUSKDEAL_PROXY_KEY`
+  for **every** authorized CLI in the same step. The old key stops
+  working the moment the secret changes; stale CLIs get `401` (with an
+  error naming `DUSKDEAL_PROXY_KEY`) until updated — there is no grace
+  period, so coordinate the rollout.
 - **Cloudflare API tokens** used for deployment are management-only:
   rotate/delete them after deploying. The worker runs on its own
   secrets and needs no API token at runtime.
 - **Abuse response:** tighten the binding limit, add a custom-domain
-  WAF rule, or rotate the MID/GID pair. Access tokens expire in
-  ~10 minutes, which bounds the value of anything a caller harvests.
+  WAF rule, rotate `PROXY_KEY`, and/or rotate the MID/GID pair or
+  `PXMART_TOKEN`. Worker-minted 711 access tokens expire in ~10
+  minutes and never leave the worker, which bounds the value of
+  anything a caller harvests.
 - **Local dev:** `npx wrangler dev` with a local `.dev.vars` file
-  (`MALL_KEY=…` etc., gitignored) — never commit real secrets.
+  (`MALL_KEY=…` etc., gitignored) — never commit real secrets. With no
+  `PROXY_KEY`/binding locally the fallbacks apply; that configuration
+  must never reach production.
