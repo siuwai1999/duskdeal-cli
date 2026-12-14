@@ -124,12 +124,20 @@ def _setup_module(package: str):
 def _hook_exit_code(module, command: str, args: argparse.Namespace) -> int | None:
     """Run a chain setup hook; None means "not handled".
 
-    Hook contract: ``run_setup(command, args)`` returns ``False``
-    when it does not handle the command.  Otherwise it may return
-    ``True`` (handled, success) or a process exit code directly —
-    PX Mart forwards ``auth.run_login``'s code so a failed login is
-    not mistaken for success.  ``True`` must be checked before the
-    ``int`` branch because ``bool`` subclasses ``int``.
+    Hook contract (binding, bool | int): ``run_setup(command, args)``
+    returns —
+
+    - ``False`` or ``None``: not handled.  The dispatcher may fall
+      through (default chain only) or report ``unsupported_command``;
+    - ``True``: handled, exit code 0 (success only);
+    - any ``int``: handled, and that int is the process exit code —
+      so a hook that handled a command but failed MUST return a
+      nonzero int, never ``False``/``True``.  (PX Mart forwards
+      ``auth.run_login``'s code for exactly this reason: a bool alone
+      cannot express handled-but-failed.)
+
+    ``True`` must be checked before the ``int`` branch because
+    ``bool`` subclasses ``int``.
     """
     hook = getattr(module, "run_setup", None) if module is not None else None
     if not callable(hook):
