@@ -1,11 +1,14 @@
-name = "duskdeal-token-broker"
+name = "duskdeal-711-proxy"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
 
-# Never expose this worker on the default *.workers.dev URL: attach a
-# custom domain (Dashboard -> Workers & Pages -> this worker ->
-# Settings -> Domains & Routes) before pointing any CLI at it.
-workers_dev = false
+# For now this worker is exposed on the default *.workers.dev URL
+# (workers_dev = true). Before public distribution, attach a custom
+# domain (Dashboard -> Workers & Pages -> this worker -> Settings ->
+# Domains & Routes) and replace workers.dev with that domain route
+# (workers_dev = false). Until then, PROXY_KEY (below) plus the
+# fail-closed TOKEN_LIMITER binding are the compensating controls.
+workers_dev = true
 
 # REQUIRED rate limiting (per Cloudflare location, approximate):
 # 60 proxy requests per IP per 60s. namespace_id must be unique within
@@ -27,22 +30,18 @@ period = 60
 # Secrets (set with `wrangler secret put`; values come from your local
 # credential files — never commit them):
 #   MALL_KEY      LoveFood mall AES key (maintainer value, per app version)
-#   MID, GID      the worker's own OPENPOINT member identifiers (711 token minting)
-#   PXMART_TOKEN  long-lived PX Pay token used for the /proxy/pxmart/store route
+#   MID, GID      this worker's own OPENPOINT member identifiers (711 token minting)
 #   PROXY_KEY     shared caller key clients send as X-Duskdeal-Proxy-Key;
 #                 REQUIRED in production — when unset the proxy routes are
 #                 open to anyone (local development only). Generate with
 #                 `openssl rand -hex 32` and give the same value to every
-#                 CLI as DUSKDEAL_PROXY_KEY.
+#                 CLI as DUSKDEAL_PROXY_KEY (and to the pxmart worker).
 #
-# Deployment checklist:
-#   1. `wrangler secret put` for all five secrets above.
-#   2. Confirm the TOKEN_LIMITER [[ratelimits]] binding below is present.
-#   3. Attach a custom domain (workers_dev = false above).
-#   4. `wrangler deploy`, then verify /health, one proxy route per chain
-#      (with the proxy key), a wrong-key 401, and POST /token -> 404.
-#      See README.md ("Verify after deploying").
-#   5. Point the CLI at this worker (DUSKDEAL_711_PROXY_URL /
-#      DUSKDEAL_PXMART_PROXY_URL + DUSKDEAL_PROXY_KEY) and release.
-#      POST /token was retired in the same release — upgrade worker and
-#      CLI together; old CLIs without local 711 credentials break.
+# Deployment checklist (see README.md):
+#   1. `wrangler secret put` for all four secrets above.
+#   2. Confirm the TOKEN_LIMITER [[ratelimits]] binding is present.
+#   3. `wrangler deploy`, then verify /health, one proxy route, and a
+#      wrong-key 401.
+#   4. Point the CLI at this worker (DUSKDEAL_711_PROXY_URL +
+#      DUSKDEAL_PROXY_KEY). The former POST /token route stays retired
+#      (404) — upgrade worker and CLI together.

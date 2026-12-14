@@ -104,7 +104,10 @@ credentials and returns upstream JSON unchanged.
 | `DUSKDEAL_PXMART_PROXY_URL` | PX Mart data-proxy worker base URL (origin; the CLI appends `/proxy/pxmart/store`). No bundled default — unset means no proxy mode. |
 
 Worker deployment, secrets (`MALL_KEY`/`MID`/`GID`, `PXMART_TOKEN`,
-`PROXY_KEY`) and rotation steps are in [`worker/README.md`](worker/README.md).
+`PROXY_KEY`) and rotation steps are in the per-adapter worker READMEs:
+[`workers/711-proxy/README.md`](workers/711-proxy/README.md) (7-ELEVEN)
+and [`workers/pxmart-proxy/README.md`](workers/pxmart-proxy/README.md)
+(PX Mart).
 
 > **Breaking change in 0.4.0:** the worker's former `POST /token`
 > route is retired (404) with no dual-track — worker and CLI must be
@@ -163,4 +166,5 @@ first, or create the venv with `--without-pip` and bootstrap pip via
 `get-pip.py`.
 
 See also: maintainer data-proxy worker self-hosting (the former token
-broker is retired in 0.4.0) in [`worker/README.md`](worker/README.md).
+broker is retired in 0.4.0) in [`workers/711-proxy/README.md`](workers/711-proxy/README.md)
+and [`workers/pxmart-proxy/README.md`](workers/pxmart-proxy/README.md).

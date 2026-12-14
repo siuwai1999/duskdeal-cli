@@ -51,12 +51,12 @@ export DUSKDEAL_PXMART_TOKEN='<your app token>'
 
 ## Proxy 模式（worker 資料代理）
 
-設定 worker 網址（origin）後，本機無 token／token 失效即改走 `GET {DUSKDEAL_PXMART_PROXY_URL}/proxy/pxmart/store`（網址若已含 `/proxy/pxmart/store` 路徑則直接使用）。PX Mart **沒有內建預設 proxy 網址**（`PX_MART_PROXY_URL = ""`），未設此 env 即無 proxy 模式。worker 端持有伺服器端的 `PXMART_TOKEN`、只回傳上游原始 JSON；CLI 端會送上共用金鑰（env `DUSKDEAL_PROXY_KEY` → 標頭 `X-Duskdeal-Proxy-Key`，worker 未設定 `PROXY_KEY` 時才免帶）。worker 回 401 代表 `DUSKDEAL_PROXY_KEY` 錯誤／未設定，錯誤訊息會直接指出該 env 變數，不會回空結果。部署與輪替細節見 [`worker/README.md`](../../worker/README.md)。
+設定 worker 網址（origin）後，本機無 token／token 失效即改走 `GET {DUSKDEAL_PXMART_PROXY_URL}/proxy/pxmart/store`（網址若已含 `/proxy/pxmart/store` 路徑則直接使用）。PX Mart **沒有內建預設 proxy 網址**（`PX_MART_PROXY_URL = ""`），未設此 env 即無 proxy 模式。worker 端持有伺服器端的 `PXMART_TOKEN`、只回傳上游原始 JSON；CLI 端會送上共用金鑰（env `DUSKDEAL_PROXY_KEY` → 標頭 `X-Duskdeal-Proxy-Key`，worker 未設定 `PROXY_KEY` 時才免帶）。worker 回 401 代表 `DUSKDEAL_PROXY_KEY` 錯誤／未設定，錯誤訊息會直接指出該 env 變數，不會回空結果。部署與輪替細節見 [`workers/pxmart-proxy/README.md`](../../workers/pxmart-proxy/README.md)。
 
 ### Worker 用的 `PXMART_TOKEN` 設定與輪替（維運者）
 
 1. **取得**：以 worker 帳號在本機互動登入（`python -m adapters.pxmart_tw.auth login`）或從自己 App 流量複製 token（即本機的 `DUSKDEAL_PXMART_TOKEN` 值），與一般 CLI 使用者方式相同；web 登入 token 不可用。
-2. **設定**：`cd worker && npx wrangler secret put PXMART_TOKEN`，於 Wrangler 提示時貼上（勿貼進聊天／issue／git）。接著依 worker README 的「Verify after deploying」以 `X-Duskdeal-Proxy-Key` 呼叫 `/health` 與 `/proxy/pxmart/store` 驗證。
+2. **設定**：`cd workers/pxmart-proxy && npx wrangler secret put PXMART_TOKEN`，於 Wrangler 提示時貼上（勿貼進聊天／issue／git）。接著依 worker README（[`workers/pxmart-proxy/README.md`](../../workers/pxmart-proxy/README.md)）的「Verify after deploying」以 `X-Duskdeal-Proxy-Key` 呼叫 `/health` 與 `/proxy/pxmart/store` 驗證。
 3. **輪替**：重新登入／抓取新 token 後重複步驟 2 並重新驗證即可；token 不會主動到期、App 登出也不撤銷，若曾外洩請立即輪替。呼叫端（CLI）不受影響（token 永不離開 worker），僅需已設定 `DUSKDEAL_PXMART_PROXY_URL` 與正確的 `DUSKDEAL_PROXY_KEY`。
 
 ## Prices / discounts

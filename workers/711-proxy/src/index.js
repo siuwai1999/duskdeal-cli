@@ -1,16 +1,17 @@
-// duskdeal-cli data proxy worker.
+// duskdeal-cli 7-ELEVEN data proxy worker (duskdeal-711-proxy).
 //
-// Holds the upstream credentials server-side and forwards whitelisted
+// Holds the LoveFood credentials server-side and forwards whitelisted
 // business-data requests, returning the upstream JSON unchanged:
 //
 //   GET  /health                    -> { "ok": true } (no proxy key needed)
-//   GET  /proxy/pxmart/store        -> PX Mart store list (server-side PX Pay token)
 //   POST /proxy/711/<endpoint>      -> LoveFood data for the three whitelisted
 //                                      endpoints, with a worker-minted token injected
 //
-// The former POST /token broker route is retired (404): no access token
-// ever leaves this worker. The 711 exchange/refresh logic below is kept
-// solely to mint and cache the worker's own LoveFood access token.
+// This worker owns ONLY the 711 routes (the PX Mart store route lives in
+// the separate duskdeal-pxmart-proxy worker). The former POST /token
+// broker route is retired (404): no access token ever leaves this
+// worker. The exchange/refresh logic below is kept solely to mint and
+// cache the worker's own LoveFood access token.
 //
 // Caller auth: when the PROXY_KEY secret is set, every /proxy/* route
 // requires a matching `X-Duskdeal-Proxy-Key` header (401 otherwise);
@@ -28,8 +29,6 @@ const UPSTREAM_ORIGIN = "https://lovefood.openpoint.com.tw";
 const EXCHANGE_PATH = "/LoveFood/api/v1/auth/exchange";
 const REFRESH_PATH = "/LoveFood/api/v1/auth/refresh";
 const LOVEFOOD_API_BASE = `${UPSTREAM_ORIGIN}/LoveFood/api`;
-const PXMART_STORE_URL = "https://alb.pxpay.com.tw/px-foodmap/app/store";
-const PXMART_USER_AGENT = "PxPay/8.1.5";
 
 const ALLOWED_711_ENDPOINTS = new Set([
   "GetNearbyStoreList",
@@ -265,29 +264,6 @@ function upstreamFailed() {
 
 // ------------------------------------------------------------------- routes
 
-async function handlePxmart(request, env) {
-  if (request.method !== "GET") {
-    return Response.json({ error: "method_not_allowed" }, { status: 405 });
-  }
-  if (!env.PXMART_TOKEN) {
-    return Response.json({ error: "proxy not configured" }, { status: 500 });
-  }
-  let upstream;
-  try {
-    upstream = await fetch(PXMART_STORE_URL, {
-      method: "GET",
-      headers: {
-        token: env.PXMART_TOKEN,
-        "User-Agent": PXMART_USER_AGENT,
-        Accept: "application/json",
-      },
-    });
-  } catch {
-    return upstreamFailed();
-  }
-  return passthrough(upstream);
-}
-
 async function handle711(request, env, rawEndpoint, url) {
   if (request.method !== "POST") {
     return Response.json({ error: "method_not_allowed" }, { status: 405 });
@@ -364,9 +340,8 @@ export default {
       return Response.json({ ok: true });
     }
 
-    const isPxmart = pathname === "/proxy/pxmart/store";
     const match711 = pathname.match(/^\/proxy\/711\/([^/]+)$/);
-    if (!isPxmart && !match711) {
+    if (!match711) {
       return Response.json({ error: "not_found" }, { status: 404 });
     }
 
@@ -379,7 +354,6 @@ export default {
     const limited = await rateLimitResponse(request, env);
     if (limited) return limited;
 
-    if (isPxmart) return handlePxmart(request, env);
     return handle711(request, env, match711[1], url);
   },
 };

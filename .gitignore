@@ -10,5 +10,5 @@ test/*.env
 mall.env
 test/*.xml
 account-debug-*.html
-worker/.dev.vars*
-worker/.wrangler/
+workers/*/.dev.vars*
+workers/*/.wrangler/

@@ -1,0 +1,45 @@
+name = "duskdeal-pxmart-proxy"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# For now this worker is exposed on the default *.workers.dev URL
+# (workers_dev = true). Before public distribution, attach a custom
+# domain (Dashboard -> Workers & Pages -> this worker -> Settings ->
+# Domains & Routes) and replace workers.dev with that domain route
+# (workers_dev = false). Until then, PROXY_KEY (below) plus the
+# fail-closed TOKEN_LIMITER binding are the compensating controls.
+workers_dev = true
+
+# REQUIRED rate limiting (per Cloudflare location, approximate):
+# 60 proxy requests per IP per 60s. namespace_id must be unique within
+# the account — change it if other workers share counters.
+# This binding is a deployment requirement, enforced at runtime:
+# if this [[ratelimits]] block is deleted or the binding fails to
+# provision, DO NOT DEPLOY — the worker itself fails closed (proxy
+# routes return 503 rate_limiter_not_configured) whenever TOKEN_LIMITER
+# is absent, unless ALLOW_LOCAL_RATE_LIMIT_FALLBACK=1 is explicitly set
+# for local `wrangler dev` only (never in production).
+[[ratelimits]]
+name = "TOKEN_LIMITER"
+namespace_id = "1001"
+
+[ratelimits.simple]
+limit = 60
+period = 60
+
+# Secrets (set with `wrangler secret put`; values come from your local
+# credential files — never commit them):
+#   PXMART_TOKEN  long-lived PX Pay token used for the /proxy/pxmart/store route
+#   PROXY_KEY     shared caller key clients send as X-Duskdeal-Proxy-Key;
+#                 REQUIRED in production — when unset the proxy route is
+#                 open to anyone (local development only). Generate with
+#                 `openssl rand -hex 32` and give the same value to every
+#                 CLI as DUSKDEAL_PROXY_KEY (and to the 711 worker).
+#
+# Deployment checklist (see README.md):
+#   1. `wrangler secret put` for both secrets above.
+#   2. Confirm the TOKEN_LIMITER [[ratelimits]] binding is present.
+#   3. `wrangler deploy`, then verify /health, the store route, and a
+#      wrong-key 401.
+#   4. Point the CLI at this worker (DUSKDEAL_PXMART_PROXY_URL +
+#      DUSKDEAL_PROXY_KEY).

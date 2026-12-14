@@ -122,7 +122,7 @@ returns a token to the client; the caller sends only the shared proxy
 key (`DUSKDEAL_PROXY_KEY`, header `X-Duskdeal-Proxy-Key`). A worker
 401 surfaces as an error naming `DUSKDEAL_PROXY_KEY`; other proxy
 failures raise a plain `SevenElevenError` (no further fallback).
-Self-hosting: [`worker/README.md`](../../worker/README.md).
+Self-hosting: [`workers/711-proxy/README.md`](../../workers/711-proxy/README.md).
 
 > **Breaking change (0.4.0):** the worker's former `POST /token`
 > route is retired (404) with no dual-track — upgrade worker and CLI
@@ -185,7 +185,7 @@ available). `duskdeal doctor` similarly reports this chain as a
 Refreshing the mall key: it is an app-wide constant bundled with the CLI
 (StringAdapter ordinal 15 in OPENPOINT 5.76.0's `libapp-core-utils.so`).
 Maintainers refresh it with `scripts/extract_mall_key.py` (see
-[`worker/README.md`](../../worker/README.md)); imported MID/GID keep
+[`workers/711-proxy/README.md`](../../workers/711-proxy/README.md)); imported MID/GID keep
 working with a new key.
 
 ## Cache (this adapter)
