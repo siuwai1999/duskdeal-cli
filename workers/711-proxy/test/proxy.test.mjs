@@ -390,7 +390,7 @@ test("711 route strips client token/params and injects the worker token", async 
   const upstreamUrl = new URL(call.url);
   assert.equal(
     `${upstreamUrl.origin}${upstreamUrl.pathname}`,
-    "https://lovefood.openpoint.com.tw/LoveFood/api/GetNearbyStoreList",
+    "https://lovefood.openpoint.com.tw/LoveFood/api/Search/FrontendStoreItemStock/GetNearbyStoreList",
   );
   // Worker token injected server-side; client token/params gone.
   assert.equal(upstreamUrl.searchParams.get("token"), WORKER_TOKEN);
@@ -441,7 +441,7 @@ test("711 GetStoreByAddress forwards only the keyword param (plus worker token)"
   const upstreamUrl = new URL(calls[0].url);
   assert.equal(
     `${upstreamUrl.origin}${upstreamUrl.pathname}`,
-    "https://lovefood.openpoint.com.tw/LoveFood/api/GetStoreByAddress",
+    "https://lovefood.openpoint.com.tw/LoveFood/api/Master/FrontendStore/GetStoreByAddress",
   );
   assert.equal(upstreamUrl.searchParams.get("keyword"), keyword);
   assert.equal(upstreamUrl.searchParams.get("token"), WORKER_TOKEN);

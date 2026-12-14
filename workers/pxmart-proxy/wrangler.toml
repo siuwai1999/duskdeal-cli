@@ -21,7 +21,7 @@ workers_dev = true
 # for local `wrangler dev` only (never in production).
 [[ratelimits]]
 name = "TOKEN_LIMITER"
-namespace_id = "1001"
+namespace_id = "1002"
 
 [ratelimits.simple]
 limit = 60

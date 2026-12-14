@@ -30,11 +30,14 @@ const EXCHANGE_PATH = "/LoveFood/api/v1/auth/exchange";
 const REFRESH_PATH = "/LoveFood/api/v1/auth/refresh";
 const LOVEFOOD_API_BASE = `${UPSTREAM_ORIGIN}/LoveFood/api`;
 
-const ALLOWED_711_ENDPOINTS = new Set([
-  "GetNearbyStoreList",
-  "GetStoreDetail",
-  "GetStoreByAddress",
-]);
+// Leaf name (what the CLI sends) -> full upstream path under
+// https://lovefood.openpoint.com.tw/LoveFood/api
+const ENDPOINT_PATHS = {
+  GetNearbyStoreList: "Search/FrontendStoreItemStock/GetNearbyStoreList",
+  GetStoreDetail: "Search/FrontendStoreItemStock/GetStoreDetail",
+  GetStoreByAddress: "Master/FrontendStore/GetStoreByAddress",
+};
+const ALLOWED_711_ENDPOINTS = new Set(Object.keys(ENDPOINT_PATHS));
 
 const PROXY_KEY_HEADER = "X-Duskdeal-Proxy-Key";
 
@@ -183,7 +186,17 @@ async function getToken(env) {
       cachedRefreshToken = null;
       cachedAccessToken = null;
     }
-    return exchange(env);
+    try {
+      return await exchange(env);
+    } catch {
+      // mid_v is single-use per second: a same-second collision with a
+      // concurrent exchange fails upstream. Wait out the second boundary
+      // and retry the exchange once (matches CLI behavior).
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      cachedRefreshToken = null;
+      cachedAccessToken = null;
+      return exchange(env);
+    }
   })().finally(() => {
     inflight = null;
   });
@@ -305,7 +318,7 @@ async function handle711(request, env, rawEndpoint, url) {
   // Build the upstream query from scratch: only the worker's own token,
   // plus `keyword` for GetStoreByAddress. No other client parameter (and
   // never a client token) is forwarded.
-  const upstreamUrl = new URL(`${LOVEFOOD_API_BASE}/${endpoint}`);
+  const upstreamUrl = new URL(`${LOVEFOOD_API_BASE}/${ENDPOINT_PATHS[endpoint]}`);
   upstreamUrl.searchParams.set("token", accessToken);
   if (endpoint === "GetStoreByAddress") {
     const keyword = url.searchParams.get("keyword");
