@@ -15,10 +15,14 @@
 // Caller auth: when the PROXY_KEY secret is set, every /proxy/* route
 // requires a matching `X-Duskdeal-Proxy-Key` header (401 otherwise);
 // when it is unset the routes are open (local development only). The
-// TOKEN_LIMITER rate-limit binding must be configured for deployment
-// (see wrangler.toml); requests without a binding fall back to a
-// best-effort per-isolate limiter. Nothing here logs tokens or `mid_v`
-// values — in fact nothing is logged at all.
+// TOKEN_LIMITER rate-limit binding is REQUIRED at runtime: proxy routes
+// fail closed with 503 when it is not configured, so a mis-deployment
+// cannot silently degrade to the weak per-isolate limiter. The sole
+// exception is the explicit local-dev opt-in
+// `ALLOW_LOCAL_RATE_LIMIT_FALLBACK=1` (or `=true`), which enables the
+// in-isolate fallback for `wrangler dev` only — never set it in
+// production. /health is unaffected either way. Nothing here logs
+// tokens or `mid_v` values — in fact nothing is logged at all.
 
 const UPSTREAM_ORIGIN = "https://lovefood.openpoint.com.tw";
 const EXCHANGE_PATH = "/LoveFood/api/v1/auth/exchange";
@@ -59,8 +63,10 @@ let cachedRefreshToken = null;
 let expiresAtMs = 0;
 let inflight = null;
 
-// Best-effort per-isolate rate limiter (60 requests / minute / IP),
-// used only when the TOKEN_LIMITER binding is unavailable.
+// Best-effort per-isolate rate limiter (60 requests / minute / IP).
+// Used ONLY under the explicit local-dev opt-in
+// ALLOW_LOCAL_RATE_LIMIT_FALLBACK=1|true when the TOKEN_LIMITER binding
+// is absent; otherwise a missing binding fails closed (503, see below).
 const rateWindows = new Map();
 function rateLimited(ip) {
   const now = Date.now();
@@ -210,13 +216,35 @@ export function checkProxyKey(request, env) {
   return timingSafeEqual(provided, env.PROXY_KEY);
 }
 
-async function rateLimitExceeded(request, env) {
+const ALLOW_LOCAL_RATE_LIMIT_FALLBACK_ENV = "ALLOW_LOCAL_RATE_LIMIT_FALLBACK";
+
+function localRateLimitFallbackAllowed(env) {
+  const value = env?.[ALLOW_LOCAL_RATE_LIMIT_FALLBACK_ENV];
+  return value === "1" || (typeof value === "string" && value.toLowerCase() === "true");
+}
+
+// Returns a Response when the request must not proceed (429 rate limited
+// or 503 rate limiter not configured), or null when it may proceed.
+// A missing TOKEN_LIMITER binding fails closed (503) unless the
+// explicit local-dev opt-in ALLOW_LOCAL_RATE_LIMIT_FALLBACK=1|true is
+// set, in which case the per-isolate fallback limiter applies.
+async function rateLimitResponse(request, env) {
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
   if (env.TOKEN_LIMITER) {
     const { success } = await env.TOKEN_LIMITER.limit({ key: ip });
-    return !success;
+    return success
+      ? null
+      : Response.json({ error: "rate_limited" }, { status: 429 });
   }
-  return rateLimited(ip);
+  if (!localRateLimitFallbackAllowed(env)) {
+    return Response.json(
+      { error: "rate_limiter_not_configured" },
+      { status: 503 },
+    );
+  }
+  return rateLimited(ip)
+    ? Response.json({ error: "rate_limited" }, { status: 429 })
+    : null;
 }
 
 // Return the upstream status/body (and content type) unchanged, without
@@ -343,13 +371,13 @@ export default {
     }
 
     // All proxy routes: shared caller key (when configured), then the
-    // rate-limit binding.
+    // rate-limit binding (fail closed with 503 when unconfigured and
+    // the local-dev fallback opt-in is not set).
     if (!checkProxyKey(request, env)) {
       return Response.json({ error: "invalid_proxy_key" }, { status: 401 });
     }
-    if (await rateLimitExceeded(request, env)) {
-      return Response.json({ error: "rate_limited" }, { status: 429 });
-    }
+    const limited = await rateLimitResponse(request, env);
+    if (limited) return limited;
 
     if (isPxmart) return handlePxmart(request, env);
     return handle711(request, env, match711[1], url);

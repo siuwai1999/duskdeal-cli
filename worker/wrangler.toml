@@ -10,10 +10,12 @@ workers_dev = false
 # REQUIRED rate limiting (per Cloudflare location, approximate):
 # 60 proxy requests per IP per 60s. namespace_id must be unique within
 # the account — change it if other workers share counters.
-# This binding is a deployment requirement: if this [[ratelimits]]
-# block is deleted or the binding fails to provision, DO NOT DEPLOY —
-# the proxy routes must never run without rate limiting in production
-# (the worker's in-isolate fallback limiter is memory-only per isolate).
+# This binding is a deployment requirement, enforced at runtime:
+# if this [[ratelimits]] block is deleted or the binding fails to
+# provision, DO NOT DEPLOY — the worker itself fails closed (proxy
+# routes return 503 rate_limiter_not_configured) whenever TOKEN_LIMITER
+# is absent, unless ALLOW_LOCAL_RATE_LIMIT_FALLBACK=1 is explicitly set
+# for local `wrangler dev` only (never in production).
 [[ratelimits]]
 name = "TOKEN_LIMITER"
 namespace_id = "1001"

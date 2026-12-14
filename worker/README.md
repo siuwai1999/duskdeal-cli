@@ -44,7 +44,10 @@ Security properties, enforced by the worker itself:
   `Authorization: Bearer …` header.
 - **Rate limiting:** every proxy route passes through the
   `TOKEN_LIMITER` ratelimits binding (`429` when exceeded). The
-  binding is a deployment requirement — see `wrangler.toml`.
+  binding is enforced at runtime: if it is not configured, proxy
+  routes fail closed with `503 {error:"rate_limiter_not_configured"}`
+  (only the explicit local-dev opt-in `ALLOW_LOCAL_RATE_LIMIT_FALLBACK=1`
+  enables the per-isolate fallback — see "Rate limiting" below).
 - **No credential logging:** the worker logs nothing; keep it that way
   (in particular, never log request URLs or headers — the injected 711
   token travels in the upstream query string).
@@ -226,13 +229,19 @@ period = 60             # only 10 or 60 allowed
 ```
 
 The worker calls `env.TOKEN_LIMITER.limit({ key: ip })` on every proxy
-route before doing any upstream work and returns `429` when exceeded;
-an in-isolate limiter remains as a fallback for local `wrangler dev`
-only. Counting is per Cloudflare location and approximate — a
-best-effort guard, not a hard cap. **The binding is required for
-deployment:** if it is missing from `wrangler.toml` or failed to
-provision, do not deploy (a paid plan may be needed for the binding;
-without it the routes would run on the per-isolate fallback alone).
+route before doing any upstream work and returns `429` when exceeded.
+Counting is per Cloudflare location and approximate — a best-effort
+guard, not a hard cap. **The binding is required, and enforced at
+runtime:** if `TOKEN_LIMITER` is not configured, proxy routes fail
+closed with `503 {error:"rate_limiter_not_configured"}` and never
+touch an upstream (`/health` is unaffected), so a mis-deployment
+cannot silently degrade to weaker limiting. The only escape hatch is
+the explicit local-development opt-in env var
+`ALLOW_LOCAL_RATE_LIMIT_FALLBACK=1` (or `=true`), which enables the
+per-isolate in-memory fallback limiter for `wrangler dev` — **never
+set it in production**. If the binding is missing from
+`wrangler.toml` or failed to provision, do not deploy (a paid plan
+may be needed for the binding).
 Adjust `limit`/`period` and redeploy to taste. For a hard edge limit,
 attach the custom domain and add a zone-level rule (Dashboard → your
 zone → Security → WAF → Rate limiting rules: path contains `/proxy/`,
@@ -248,10 +257,12 @@ node --test worker/test/proxy.test.mjs
 ```
 
 `worker/test/proxy.test.mjs` (node:test, mocked `fetch`) covers the
-endpoint whitelist, proxy-key allow/deny, the rate-limit binding,
+endpoint whitelist, proxy-key allow/deny, the rate-limit binding
+(present → `429`, missing → fail-closed `503`, local-dev opt-in),
 client-token stripping and worker-token injection for 711, the PX
-Mart server-token header, `/token` retirement, and upstream
-status/body passthrough.
+Mart server-token header, `/token` retirement, upstream status/body
+passthrough, and the no-credential-leak invariant on token-mint and
+upstream fetch failures (generic `502`, no token/`mid_v`/URL).
 
 ## Operations
 
@@ -282,6 +293,8 @@ status/body passthrough.
   minutes and never leave the worker, which bounds the value of
   anything a caller harvests.
 - **Local dev:** `npx wrangler dev` with a local `.dev.vars` file
-  (`MALL_KEY=…` etc., gitignored) — never commit real secrets. With no
-  `PROXY_KEY`/binding locally the fallbacks apply; that configuration
-  must never reach production.
+  (`MALL_KEY=…` etc., gitignored) — never commit real secrets. Without
+  a ratelimits binding locally, set `ALLOW_LOCAL_RATE_LIMIT_FALLBACK=1`
+  in `.dev.vars` to opt into the per-isolate fallback limiter (without
+  it proxy routes return `503 rate_limiter_not_configured`); that
+  opt-in — like an unset `PROXY_KEY` — must never reach production.

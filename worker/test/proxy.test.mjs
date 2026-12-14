@@ -18,6 +18,18 @@ const WORKER_TOKEN = "worker-minted-711-token-value";
 const CLIENT_TOKEN = "client-supplied-token-value";
 const PXMART_TOKEN = "pxmart-server-token-value";
 const PROXY_KEY = "proxy-secret-value";
+// Deliberately planted in mock upstream error messages: none of these
+// strings may ever appear in a worker error response.
+const LEAK_TOKEN = "leak-token-FAKE123";
+const LEAK_MIDV = "leak-midv-FAKE456";
+const LEAK_URL = `https://lovefood.openpoint.com.tw/LoveFood/api/GetNearbyStoreList?token=${LEAK_TOKEN}`;
+
+function assertNoCredentialLeak(text, extraForbidden = []) {
+  for (const bad of [LEAK_TOKEN, LEAK_MIDV, LEAK_URL, "lovefood.openpoint.com.tw", ...extraForbidden]) {
+    assert.equal(text.includes(bad), false, `response must not contain: ${bad}`);
+  }
+  assert.equal(text.includes("access_token"), false);
+}
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -228,6 +240,60 @@ test("proxy routes honour the rate-limit binding (429, upstream untouched)", asy
   assert.equal(mock.calls.length, 0);
 });
 
+test("proxy routes fail closed (503) when the rate-limit binding is missing", async (t) => {
+  const mock = installMockFetch();
+  t.after(() => mock.restore());
+  const env = makeEnv({ TOKEN_LIMITER: undefined });
+
+  const px = await worker.fetch(proxyRequest("/proxy/pxmart/store"), env);
+  assert.equal(px.status, 503);
+  assert.deepEqual(await px.json(), { error: "rate_limiter_not_configured" });
+
+  const e711 = await worker.fetch(
+    proxyRequest("/proxy/711/GetNearbyStoreList", { method: "POST", body: {} }),
+    env,
+  );
+  assert.equal(e711.status, 503);
+  assert.deepEqual(await e711.json(), { error: "rate_limiter_not_configured" });
+
+  // No upstream call (and no token minting) on either route.
+  assert.equal(mock.calls.length, 0);
+
+  // /health is unaffected by the missing binding.
+  const health = await worker.fetch(
+    new Request("https://worker.example/health"),
+    env,
+  );
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { ok: true });
+});
+
+test("missing rate-limit binding only falls back with the explicit local-dev opt-in", async (t) => {
+  const mock = installMockFetch();
+  t.after(() => mock.restore());
+
+  // Opt-in set: in-isolate fallback limiter applies and the request proceeds.
+  const optIn = makeEnv({
+    TOKEN_LIMITER: undefined,
+    ALLOW_LOCAL_RATE_LIMIT_FALLBACK: "1",
+  });
+  const ok = await worker.fetch(proxyRequest("/proxy/pxmart/store"), optIn);
+  assert.equal(ok.status, 200);
+  assert.equal(mock.calls.length, 1);
+
+  // Any other value is not an opt-in: still fail closed.
+  for (const value of ["0", "yes", ""]) {
+    const env = makeEnv({
+      TOKEN_LIMITER: undefined,
+      ALLOW_LOCAL_RATE_LIMIT_FALLBACK: value,
+    });
+    const res = await worker.fetch(proxyRequest("/proxy/pxmart/store"), env);
+    assert.equal(res.status, 503, JSON.stringify(value));
+    assert.deepEqual(await res.json(), { error: "rate_limiter_not_configured" });
+  }
+  assert.equal(mock.calls.length, 1);
+});
+
 // -------------------------------------------------------------------- pxmart
 
 test("pxmart route injects the server token header and returns upstream verbatim", async (t) => {
@@ -274,6 +340,29 @@ test("pxmart route returns 500 without calling upstream when PXMART_TOKEN is uns
 });
 
 // ---------------------------------------------------------------------- 711
+
+// NOTE: this test must run before any successful 711 call in this file —
+// the worker's module-level token cache would otherwise hold a minted
+// token and getToken() would never reach the failing exchange mock.
+test("711 token-mint failure returns a generic 502 with no credential leak", async (t) => {
+  const mock = installMockFetch({
+    exchange: () => {
+      throw new Error(`exchange failed for ${LEAK_URL} mid_v=${LEAK_MIDV} token=${LEAK_TOKEN}`);
+    },
+  });
+  t.after(() => mock.restore());
+
+  const res = await worker.fetch(
+    proxyRequest("/proxy/711/GetNearbyStoreList", { method: "POST", body: {} }),
+    makeEnv(),
+  );
+  const text = await res.text();
+  assert.equal(res.status, 502);
+  assert.deepEqual(JSON.parse(text), { error: "upstream request failed" });
+  assertNoCredentialLeak(text, [WORKER_TOKEN]);
+  // The exchange was attempted, but no business call was made.
+  assert.equal(business711Calls(mock.calls).length, 0);
+});
 
 test("711 route rejects non-whitelisted endpoints with 404 (no upstream call)", async (t) => {
   const mock = installMockFetch();
@@ -333,6 +422,35 @@ test("711 route strips client token/params and injects the worker token", async 
   assert.deepEqual(forwardedBody.CurrentLocation, { Latitude: 25.033, Longitude: 121.565 });
   assert.equal("token" in forwardedBody, false);
   assert.equal(JSON.stringify(call).includes(CLIENT_TOKEN), false);
+});
+
+test("upstream fetch failure returns a generic 502 with no credential leak (711 + pxmart)", async (t) => {
+  // Runs after a successful 711 mint above, so the business call itself
+  // (with the cached worker token in its URL/headers) is what fails.
+  const mock = installMockFetch({
+    lovefood: () => {
+      throw new Error(`fetch failed for ${LEAK_URL} mid_v=${LEAK_MIDV} token=${WORKER_TOKEN}`);
+    },
+    pxmart: () => {
+      throw new Error(`fetch failed token=${PXMART_TOKEN} ${LEAK_URL}`);
+    },
+  });
+  t.after(() => mock.restore());
+
+  const res711 = await worker.fetch(
+    proxyRequest("/proxy/711/GetNearbyStoreList", { method: "POST", body: {} }),
+    makeEnv(),
+  );
+  const text711 = await res711.text();
+  assert.equal(res711.status, 502);
+  assert.deepEqual(JSON.parse(text711), { error: "upstream request failed" });
+  assertNoCredentialLeak(text711, [WORKER_TOKEN]);
+
+  const resPx = await worker.fetch(proxyRequest("/proxy/pxmart/store"), makeEnv());
+  const textPx = await resPx.text();
+  assert.equal(resPx.status, 502);
+  assert.deepEqual(JSON.parse(textPx), { error: "upstream request failed" });
+  assertNoCredentialLeak(textPx, [PXMART_TOKEN]);
 });
 
 test("711 GetStoreByAddress forwards only the keyword param (plus worker token)", async (t) => {
