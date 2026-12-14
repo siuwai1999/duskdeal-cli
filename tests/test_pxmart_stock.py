@@ -7,8 +7,10 @@ from the official app endpoint; they contain no account data.
 import json
 
 import pytest
+import requests
 
 from adapters import registry
+from adapters.base import AdapterError, adapter_from_module
 from adapters.pxmart_tw import catalog as pxmart_catalog
 from adapters.pxmart_tw import stock as pxmart_stock
 from adapters.pxmart_tw.stock import PxMartError, nearby_stock, store_stock
@@ -88,11 +90,15 @@ _LAT, _LNG = 25.13, 121.74
 
 
 class FakeResponse:
-    def __init__(self, payload):
+    def __init__(self, payload, status_code=200):
         self._payload = payload
+        self.status_code = status_code
 
     def raise_for_status(self):
-        pass
+        if self.status_code >= 400:
+            raise requests.HTTPError(
+                f"{self.status_code} error", response=self
+            )
 
     def json(self):
         return self._payload
@@ -101,13 +107,37 @@ class FakeResponse:
 class FakeSession:
     """Capture the single nationwide GET and replay a fixed payload."""
 
-    def __init__(self, payload):
+    def __init__(self, payload, status_code=200):
         self.payload = payload
+        self.status_code = status_code
         self.get_calls = []
+        self.post_calls = []
 
     def get(self, url, headers=None, timeout=None, **kwargs):
         self.get_calls.append((url, headers, timeout))
-        return FakeResponse(self.payload)
+        return FakeResponse(self.payload, status_code=self.status_code)
+
+    def post(self, url, json=None, params=None, headers=None, timeout=None, **kwargs):
+        self.post_calls.append((url, json, params, headers, timeout))
+        return FakeResponse(self.payload, status_code=self.status_code)
+
+
+class BadJsonResponse:
+    status_code = 200
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        raise ValueError("not json")
+
+
+class BadJsonSession:
+    def get(self, url, headers=None, timeout=None, **kwargs):
+        return BadJsonResponse()
+
+    def post(self, url, **kwargs):
+        return BadJsonResponse()
 
 
 @pytest.fixture()
@@ -279,3 +309,136 @@ def test_cli_nearby_and_store_without_cli_changes(token_env, monkeypatch, capsys
         assert data["store"]["stock_source"] is None
     finally:
         registry.reset_registry()
+
+
+def _without_updated_at(store):
+    return {k: v for k, v in store.items() if k != "updated_at"}
+
+
+def test_proxy_and_login_handlers_normalize_same_payload(token_env, monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_PXMART_PROXY_URL", "https://worker.example")
+    monkeypatch.setenv("DUSKDEAL_PROXY_KEY", "proxy-secret")
+    login_handlers = pxmart_stock.MODE_HANDLERS["login"]
+    proxy_handlers = pxmart_stock.MODE_HANDLERS["proxy"]
+
+    login_session = FakeSession(PAYLOAD)
+    proxy_session = FakeSession(PAYLOAD)
+    login_stores = login_handlers["nearby"](_LAT, _LNG, session=login_session)
+    proxy_stores = proxy_handlers["nearby"](_LAT, _LNG, session=proxy_session)
+
+    assert proxy_session.get_calls[0][0] == (
+        "https://worker.example/proxy/pxmart/store"
+    )
+    proxy_headers = proxy_session.get_calls[0][1]
+    assert proxy_headers["X-Duskdeal-Proxy-Key"] == "proxy-secret"
+    assert "token" not in proxy_headers
+
+    assert [_without_updated_at(s) for s in proxy_stores] == [
+        _without_updated_at(s) for s in login_stores
+    ]
+    assert proxy_stores[0]["total_qty"] == 9
+
+    # goodsStock=null keeps unknown-stock semantics in both modes.
+    login_store = login_handlers["store"]("077700", _LAT, _LNG, session=FakeSession(PAYLOAD))
+    proxy_store = proxy_handlers["store"]("077700", _LAT, _LNG, session=FakeSession(PAYLOAD))
+    assert login_store["total_qty"] is None
+    assert proxy_store["total_qty"] is None
+    assert _without_updated_at(proxy_store) == _without_updated_at(login_store)
+
+
+def test_login_auth_expired_falls_back_to_proxy_via_adapter(token_env, monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_PXMART_PROXY_URL", "https://worker.example")
+    monkeypatch.setattr(
+        pxmart_stock,
+        "http_client",
+        lambda session=None: FakeSession(
+            {"code": 401, "message": "查無會員資料，請重新登入", "result": None}
+        ),
+    )
+    proxy_calls = []
+
+    def fake_proxy_get_json(url, timeout=20, session=None):
+        proxy_calls.append(url)
+        return PAYLOAD
+
+    monkeypatch.setattr(pxmart_stock, "proxy_get_json", fake_proxy_get_json)
+    adapter = adapter_from_module(pxmart_stock)
+    stores, warnings = adapter.nearby(_LAT, _LNG)
+
+    assert proxy_calls == ["https://worker.example/proxy/pxmart/store"]
+    assert [s["store_id"] for s in stores] == ["011600"]
+    assert stores[0]["total_qty"] == 9
+    assert warnings == []
+
+
+def test_non_auth_upstream_error_does_not_call_proxy(token_env, monkeypatch):
+    monkeypatch.setenv("DUSKDEAL_PXMART_PROXY_URL", "https://worker.example")
+    monkeypatch.setattr(
+        pxmart_stock,
+        "http_client",
+        lambda session=None: FakeSession(
+            {"code": 500, "message": "server exploded", "result": None}
+        ),
+    )
+    proxy_calls = []
+    monkeypatch.setattr(
+        pxmart_stock,
+        "proxy_get_json",
+        lambda url, timeout=20, session=None: proxy_calls.append(url) or PAYLOAD,
+    )
+    adapter = adapter_from_module(pxmart_stock)
+    with pytest.raises(PxMartError, match="server exploded") as excinfo:
+        adapter.nearby(_LAT, _LNG)
+    assert not isinstance(excinfo.value, pxmart_stock.PxMartAuthExpired)
+    assert proxy_calls == []
+
+
+def test_proxy_worker_401_mentions_proxy_key_env(monkeypatch):
+    from adapters.proxy_client import proxy_get_json, proxy_headers
+
+    monkeypatch.setenv("DUSKDEAL_PROXY_KEY", "proxy-secret")
+    assert proxy_headers() == {"X-Duskdeal-Proxy-Key": "proxy-secret"}
+    monkeypatch.delenv("DUSKDEAL_PROXY_KEY", raising=False)
+    assert proxy_headers() == {}
+
+    session = FakeSession({"error": "unauthorized"}, status_code=401)
+    with pytest.raises(AdapterError, match="DUSKDEAL_PROXY_KEY"):
+        proxy_get_json("https://worker.example/proxy/pxmart/store", session=session)
+
+
+def test_proxy_client_non_json_and_5xx_are_adapter_errors():
+    from adapters.proxy_client import proxy_get_json, proxy_post_json
+
+    with pytest.raises(AdapterError):
+        proxy_get_json("https://worker.example/proxy/pxmart/store", session=BadJsonSession())
+    with pytest.raises(AdapterError, match="500"):
+        proxy_post_json(
+            "https://worker.example/proxy/711/GetNearbyStoreList",
+            {"keyword": "x"},
+            session=FakeSession({"error": "boom"}, status_code=500),
+        )
+
+
+def test_auth_error_classes_and_mode_predicates(monkeypatch, tmp_path):
+    from adapters.base import AuthExpiredError, AuthMissingError
+
+    assert issubclass(pxmart_stock.PxMartAuthMissing, PxMartError)
+    assert issubclass(pxmart_stock.PxMartAuthMissing, AuthMissingError)
+    assert issubclass(pxmart_stock.PxMartAuthExpired, PxMartError)
+    assert issubclass(pxmart_stock.PxMartAuthExpired, AuthExpiredError)
+
+    monkeypatch.delenv("DUSKDEAL_PXMART_TOKEN", raising=False)
+    monkeypatch.setenv("DUSKDEAL_PXMART_TOKEN_FILE", str(tmp_path / "none.env"))
+    monkeypatch.chdir(tmp_path)
+    assert pxmart_stock._find_token() is None
+    assert pxmart_stock.has_login_credentials() is False
+
+    monkeypatch.setenv("DUSKDEAL_PXMART_TOKEN", _TOKEN)
+    assert pxmart_stock._find_token() == _TOKEN
+    assert pxmart_stock.has_login_credentials() is True
+
+    monkeypatch.delenv("DUSKDEAL_PXMART_PROXY_URL", raising=False)
+    monkeypatch.setattr(pxmart_stock, "PX_MART_PROXY_URL", "")
+    assert pxmart_stock.proxy_available() is False
+    monkeypatch.setenv("DUSKDEAL_PXMART_PROXY_URL", "https://worker.example")
+    assert pxmart_stock.proxy_available() is True
