@@ -125,8 +125,6 @@ _ACCESS_TOKEN_ENV_VARS = (
 
 _LOCAL_SP_KEY_ENV_VARS = ("DUSKDEAL_711_LOCAL_SP_KEY",)
 
-_TOKEN_BROKER_ENV_VARS = ("DUSKDEAL_711_TOKEN_URL",)
-
 # Private data-proxy worker base URL bundled with the CLI (the worker
 # formerly hosting the retired token broker; it now only forwards
 # whitelisted upstream JSON and never returns a token).  The
@@ -357,21 +355,6 @@ def mid_gid_from_prefs(xml_texts: dict[str, str]) -> tuple[str, str]:
         decode_stored_value(found[_PREFS_KEY_MID]),
         decode_stored_value(found[_PREFS_KEY_GID]),
     )
-
-
-def get_token_broker_url() -> str | None:
-    """Legacy ``DUSKDEAL_711_TOKEN_URL`` value from env / mall.env.
-
-    The token broker itself is retired and no default URL is bundled
-    any more; this only reports an explicitly configured value (used
-    by the legacy doctor check until it is generalized).
-    """
-    if "DUSKDEAL_711_TOKEN_URL" in os.environ:
-        return os.environ["DUSKDEAL_711_TOKEN_URL"].strip().rstrip("/") or None
-    url = _setting(*_TOKEN_BROKER_ENV_VARS)
-    if url:
-        return url.strip().rstrip("/")
-    return None
 
 
 def get_proxy_url() -> str | None:
@@ -1224,13 +1207,6 @@ def credential_status() -> dict:
             "source": source if value else "none",
             "length": len(value) if value else 0,
         }
-    broker_url = get_token_broker_url()
-    _, broker_source = _setting_with_source(*_TOKEN_BROKER_ENV_VARS)
-    status["token_broker"] = {
-        "configured": bool(broker_url),
-        "source": broker_source if broker_url else "none",
-        "length": len(broker_url) if broker_url else 0,
-    }
     local_sp_key = get_local_sp_key()
     _, local_sp_source = _setting_with_source(*_LOCAL_SP_KEY_ENV_VARS)
     if local_sp_key and local_sp_source == "none":

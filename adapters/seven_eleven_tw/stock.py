@@ -114,6 +114,11 @@ def has_live_credentials() -> bool:
     return has_login_credentials() or proxy_available()
 
 
+def credential_status() -> dict:
+    """Per-source configuration status for ``doctor`` (see ``auth``)."""
+    return auth.credential_status()
+
+
 def _accepts_kw(fn, name: str) -> bool:
     """True when ``fn`` can be called with keyword ``name``."""
     try:

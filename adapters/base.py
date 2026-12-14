@@ -395,6 +395,19 @@ class Adapter:
             return bool(hook())
         return True
 
+    def credential_status(self) -> dict | None:
+        """Forward to the stock module's optional ``credential_status`` hook.
+
+        Returns ``None`` when the stock module defines no such hook
+        (legacy/single-mode adapters and test fakes), so generic
+        consumers such as ``doctor`` can skip the adapter's offline
+        credential check instead of crashing.
+        """
+        hook = getattr(self.stock, "credential_status", None)
+        if callable(hook):
+            return hook()
+        return None
+
     def _with_mode_fallback(self, attempt: Callable) -> Any:
         """Run ``attempt(mode, handlers)`` for the first mode that works.
 
