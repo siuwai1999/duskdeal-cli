@@ -120,7 +120,7 @@ def nearby_stock(
         stores = stores[:limit]
     if canonicalize_ids:
         for store in stores:
-            _apply_canonical_id(store, session)
+            _apply_canonical_id(store, http)
 
     if enrich:
         enrich_stores(stores, latitude, longitude, session=http)
@@ -185,17 +185,19 @@ def _apply_canonical_id(store: dict, session=None) -> None:
     The stock payload identifies stores by ``oldPKey``, but the
     emitted ``store_id`` is the directory id — canonical across
     search (far/zero hits carry only that), store, and nearby.
-    Resolution order: a remembered pairing, then (when a session
-    is given) the directory entry matching the store name —
-    learned on the spot, so canonicalization does not depend on
-    the on-disk id map surviving (e.g. ``--no-cache``).  Only when
+    Resolution order: a remembered pairing, then the directory
+    entry matching the store name — learned on the spot, so
+    canonicalization does not depend on the on-disk id map
+    surviving (e.g. ``--no-cache``).  ``session`` may be ``None``
+    (the CLI default): the catalog then uses its own shared
+    client, so the by-name step must run regardless.  Only when
     the directory has no name match does the row keep the stock
     id, which remains accepted as store input.
     """
     mapped = _recall_id_mapping(store.get("store_id"))
     if mapped and mapped.get("store_id"):
         store["store_id"] = mapped["store_id"]
-    elif session is not None:
+    else:
         hit = _remember_mapping_by_name(store, session)
         if hit is not None and hit.get("store_id"):
             store["store_id"] = hit["store_id"]
@@ -315,7 +317,7 @@ def store_stock(
             # still resolve to a zero-stock store below; this also
             # canonicalizes the emitted id (by-name resolution
             # applies even when the id map cannot persist).
-            _apply_canonical_id(store, session)
+            _apply_canonical_id(store, http_client(session))
             enrich_stores([store], latitude, longitude, session=session)
             return store
 

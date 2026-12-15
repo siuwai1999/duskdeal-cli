@@ -362,6 +362,53 @@ def test_family_store_oldpkey_canonical_even_without_cached_mapping(monkeypatch)
     assert store["store_id"] == "022915"
 
 
+def test_family_nearby_canonicalizes_with_default_session(monkeypatch):
+    """CLI path (no explicit session): by-name resolution must still
+    run — regression for the ``session is not None`` guard that made
+    it dead code whenever the caller passed ``session=None``."""
+    from adapters.family_mart_tw import stock as family_stock
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "search_stores",
+        lambda keyword, session=None: [
+            {"store_id": "D1", "name": "全家第一店", "address": "高雄市",
+             "latitude": 22.625015, "longitude": 120.285308, "chain": "family-mart-tw"},
+            {"store_id": "D2", "name": "全家第二店", "address": "高雄市",
+             "latitude": 22.625015, "longitude": 120.285308, "chain": "family-mart-tw"},
+        ],
+    )
+    monkeypatch.setattr(
+        family_stock, "http_client", lambda session=None: FakeSession()
+    )
+    stores = nearby_stock(22.62477, 120.28468, enrich=False)  # no session=
+    by_name = {s["name"]: s for s in stores}
+    assert by_name["全家第一店"]["store_id"] == "D1"
+    assert by_name["全家第二店"]["store_id"] == "D2"
+
+
+def test_family_store_oldpkey_canonical_with_default_session(monkeypatch):
+    """CLI-path ``store`` by oldPKey with no explicit session still
+    canonicalizes via by-name directory resolution."""
+    from adapters.family_mart_tw import stock as family_stock
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "search_stores",
+        lambda keyword, session=None: [{
+            "store_id": "022915", "name": "全家第一店",
+            "address": "高雄市鹽埕區大仁路59號",
+            "latitude": 22.625015, "longitude": 120.285308,
+            "chain": "family-mart-tw",
+        }],
+    )
+    monkeypatch.setattr(
+        family_stock, "http_client", lambda session=None: FakeSession()
+    )
+    monkeypatch.setattr(family_stock, "enrich_stores", lambda *a, **kw: None)
+    store = store_stock("007122", 22.62477, 120.28468)  # no session=
+    assert store is not None
+    assert store["store_id"] == "022915"
+
+
 def test_family_store_oldpkey_resolved_via_specific_query(monkeypatch):
     """Never-learned oldPKey, sold out: the specific OldPKeys query
     supplies store identity, the directory resolves pkeynew+coords,
