@@ -152,7 +152,7 @@ def test_family_search_limit_slices_before_merge_and_enrich(monkeypatch):
         "全家", 22.62477, 120.28468, session=session, limit=1,
     )
     assert [h["name"] for h in hits] == ["全家第一店"]  # nearest directory hit
-    assert hits[0]["store_id"] == "007122"  # stock id merged in
+    assert hits[0]["store_id"] == "D1"  # canonical directory id kept when merging
     assert "product-111" in session.requested_codes
     assert "product-222" not in session.requested_codes
 
@@ -267,7 +267,9 @@ def test_family_store_oldpkey_mapping_learned_then_zero_when_sold_out(monkeypatc
         }],
     )
     stocked = store_stock("007122", 22.62477, 120.28468, session=FakeSession())
-    assert stocked["store_id"] == "007122"
+    # Learned-by-name mapping canonicalizes the emitted id to pkeynew
+    # even when queried by the stock oldPKey.
+    assert stocked["store_id"] == "022915"
     assert stocked["total_qty"] == 1
 
     sold_out_payload = {"code": 1, "data": [TWO_STORES["data"][1]]}  # only 第二店
@@ -297,7 +299,16 @@ def test_family_search_learns_oldpkey_mapping_for_later_zero_store(monkeypatch):
     hits = family_stock.search_stores(
         "第一", 22.62477, 120.28468, session=FakeSession()
     )
-    assert hits[0]["store_id"] == "007122"  # merged stock id
+    assert hits[0]["store_id"] == "022915"  # canonical directory id (merged)
+
+    # The learned mapping also canonicalizes nearby rows for the same
+    # store; rows with no known mapping keep their stock id (fallback).
+    nearby = nearby_stock(
+        22.62477, 120.28468, session=FakeSession(), enrich=False
+    )
+    nearby_by_name = {s["name"]: s for s in nearby}
+    assert nearby_by_name["全家第一店"]["store_id"] == "022915"
+    assert nearby_by_name["全家第二店"]["store_id"] == "007123"
 
     sold_out_payload = {"code": 1, "data": [TWO_STORES["data"][1]]}
     store = store_stock(

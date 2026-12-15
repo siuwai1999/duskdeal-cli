@@ -134,7 +134,9 @@ def test_store_stock_accepts_catalog_pkeynew(monkeypatch):
     session = FakeSession(PAYLOAD)
     store = store_stock("022915", 22.62477, 120.28468, session=session)
     assert store is not None
-    assert store["store_id"] == "007122"
+    # Canonical emitted id is the directory pkeynew, not the stock
+    # oldPKey (007122) — same store must carry one id on every path.
+    assert store["store_id"] == "022915"
     assert store["name"] == "全家高雄大仁店"
     # distance_m must be relative to the caller's reference point,
     # not the ~0m from the catalog-coordinate lookup used to resolve.
@@ -167,9 +169,10 @@ def test_search_stores_merges_live_stock(monkeypatch):
     )
     by_name = {h["name"]: h for h in hits}
     near = by_name["全家高雄大仁店"]
-    # Merged hits carry the stock oldPKey (007122), not the directory
-    # pkeynew (022915), so search -> store chaining works.
-    assert near["store_id"] == "007122"
+    # Merged hits keep the canonical directory pkeynew (022915); the
+    # stock oldPKey (007122) is an internal alias, still accepted as
+    # store input, so search -> store chaining works either way.
+    assert near["store_id"] == "022915"
     assert near["total_qty"] == 3
     assert near["categories"] and near["stock_source"] == "live"
     assert near["discount_rate"] == 0.7

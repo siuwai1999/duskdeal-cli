@@ -69,6 +69,10 @@ chain 為 `seven-eleven-tw`、`family-mart-tw`、`pxmart-tw` 或 `all`；`all` �
   not_found。裸 `oldPKey`（如 007122）在零庫存時靠先前有貨時學到的 id 對應
   （disk cache 30 天）回零庫存門市；從未記錄過的 oldPKey 則以指定門市查詢取得身分
   再對目錄解析，同樣回零庫存門市而不是誤報失敗。
+- **全家 `store_id` 一律是目錄 pkeynew**：search／store／nearby 回傳同一家店時 id 相同，可直接當身份比對、去重與快取
+  key；庫存 API 的 `oldPKey` 只是內部別名（輸入仍接受、解析後不對外回顯，無專屬欄位，三家 JSON 結構一致）。
+  例外：pairing 從未學到時 nearby 列可能暫回 oldPKey。用 oldPKey 查詢時 `query.store_id` 仍回顯輸入別名，
+  身份比對請以 `store.store_id` 為準。
 - **全聯商品**：只有品名與數量，沒有價格與圖片欄位值（上游不提供）。
 - **`nearby` 只列有即期庫存的門市**（三家一致，零庫存不佔 `--limit` 名額）。
   要確認某店沒貨或總量是 0，用 `store` 查該店；用 `search` 看近距離命中也是 0

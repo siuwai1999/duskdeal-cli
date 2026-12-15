@@ -69,6 +69,7 @@ def nearby_stock(
     enrich: bool = True,
     old_pkeys: list[str] | None = None,
     include_zero: bool = False,
+    canonicalize_ids: bool = True,
 ) -> list[dict]:
     """Return nearby stores with their near-expiry stock, nearest first.
 
@@ -79,6 +80,10 @@ def nearby_stock(
     ``old_pkeys`` restricts the upstream query to specific stores;
     ``include_zero`` keeps zero-stock rows (default filters them,
     matching the other chain's nearby semantics).
+    ``canonicalize_ids`` rewrites each row's stock ``oldPKey`` to the
+    directory ``pkeynew`` when that pairing has been learned (the
+    emitted ``store_id`` is canonical across paths); internal callers
+    that must match or key on the stock id pass ``False``.
     """
     http = http_client(session)
     try:
@@ -113,6 +118,9 @@ def nearby_stock(
         stores = [store for store in stores if (store.get("total_qty") or 0) > 0]
     if limit is not None:
         stores = stores[:limit]
+    if canonicalize_ids:
+        for store in stores:
+            _apply_canonical_id(store)
 
     if enrich:
         enrich_stores(stores, latitude, longitude, session=http)
@@ -171,6 +179,20 @@ def _recall_id_mapping(old_key) -> dict | None:
     return None
 
 
+def _apply_canonical_id(store: dict) -> None:
+    """Rewrite a stock row's ``store_id`` to the directory pkeynew.
+
+    The stock payload identifies stores by ``oldPKey``, but the
+    emitted ``store_id`` is the directory id — canonical across
+    search (far/zero hits carry only that), store, and nearby.
+    Rows whose pairing has not been learned yet keep the stock id
+    as fallback; it remains accepted as store input.
+    """
+    mapped = _recall_id_mapping(store.get("store_id"))
+    if mapped and mapped.get("store_id"):
+        store["store_id"] = mapped["store_id"]
+
+
 def _remember_mapping_by_name(store: dict, session) -> None:
     """Learn oldPKey->pkeynew for a stocked store via its directory name."""
     name = store.get("name") or ""
@@ -207,6 +229,7 @@ def _catalog_hit_from_specific(old_key, latitude, longitude, session) -> dict | 
             enrich=False,
             old_pkeys=[str(old_key)],
             include_zero=True,
+            canonicalize_ids=False,
         )
     except Exception:
         return None
@@ -265,7 +288,8 @@ def store_stock(
     # Scan unenriched: nearby payloads may list many stores, but only
     # the matched one (below) pays for price enrichment.
     for store in nearby_stock(
-        latitude, longitude, timeout=timeout, session=session, enrich=False
+        latitude, longitude, timeout=timeout, session=session, enrich=False,
+        canonicalize_ids=False,
     ):
         if store["store_id"] == store_id:
             # Learn the directory mapping now, while the store has
@@ -273,6 +297,7 @@ def store_stock(
             # still resolve to a zero-stock store below.
             if _recall_id_mapping(store_id) is None:
                 _remember_mapping_by_name(store, session)
+            _apply_canonical_id(store)
             enrich_stores([store], latitude, longitude, session=session)
             return store
 
@@ -311,6 +336,7 @@ def store_stock(
             timeout=timeout,
             session=session,
             enrich=False,
+            canonicalize_ids=False,
         ):
             if normalize_name(store.get("name") or "") == normalize_name(
                 catalog_hit.get("name") or ""
@@ -327,6 +353,9 @@ def store_stock(
                 if recomputed is not None:
                     store["distance_m"] = recomputed
                 _remember_id_mapping(store.get("store_id"), catalog_hit)
+                store["store_id"] = (
+                    catalog_hit.get("store_id") or store["store_id"]
+                )
                 enrich_stores([store], latitude, longitude, session=session)
                 return store
         # The catalog knows this store, and the stock query centered
@@ -473,10 +502,13 @@ def search_stores(
             params = inspect.signature(nearby_stock).parameters
         except (TypeError, ValueError):  # pragma: no cover - defensive
             params = {}
-        if "enrich" in params or any(
+        accepts_kwargs = any(
             p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-        ):
+        )
+        if "enrich" in params or accepts_kwargs:
             kwargs["enrich"] = False
+        if "canonicalize_ids" in params or accepts_kwargs:
+            kwargs["canonicalize_ids"] = False
         try:
             summary_box["result"] = nearby_stock(
                 latitude, longitude, timeout=timeout, session=http, **kwargs
@@ -528,14 +560,14 @@ def search_stores(
     for hit in hits:
         match = stock_by_name.get(normalize_name(hit.get("name") or ""))
         if match is not None:
-            # Directory ids (pkeynew) cannot always be used with the
-            # stock API; replace with the stock oldPKey so that
-            # search -> store chaining works for merged hits.  Also
-            # remember the pairing (snapshot before the id swap) so a
-            # later sold-out store query by oldPKey resolves back to
-            # this directory entry.
+            # The directory id (pkeynew) cannot always be used with
+            # the stock API, but it is the canonical emitted
+            # store_id (far/zero hits carry only that), so merged
+            # hits keep it; store_stock accepts either id.  Also
+            # remember the oldPKey -> directory pairing (snapshot
+            # is the hit) so a later sold-out store query by
+            # oldPKey resolves back to this directory entry.
             _remember_id_mapping(match.get("store_id"), dict(hit))
-            hit["store_id"] = match.get("store_id", hit.get("store_id"))
             for field in (
                 "total_qty", "categories", "discount_rate",
                 "stock_source", "updated_at",
