@@ -319,6 +319,49 @@ def test_family_search_learns_oldpkey_mapping_for_later_zero_store(monkeypatch):
     assert store["store_id"] == "022915"
 
 
+def test_family_nearby_canonicalizes_rows_by_name_when_unlearned(monkeypatch):
+    """Fresh cache: nearby rows resolve oldPKey->directory id by name
+    instead of emitting the stock id."""
+    from adapters.family_mart_tw import stock as family_stock
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "search_stores",
+        lambda keyword, session=None: [
+            {"store_id": "D1", "name": "全家第一店", "address": "高雄市",
+             "latitude": 22.625015, "longitude": 120.285308, "chain": "family-mart-tw"},
+            {"store_id": "D2", "name": "全家第二店", "address": "高雄市",
+             "latitude": 22.625015, "longitude": 120.285308, "chain": "family-mart-tw"},
+        ],
+    )
+    stores = nearby_stock(
+        22.62477, 120.28468, session=FakeSession(), enrich=False
+    )
+    by_name = {s["name"]: s for s in stores}
+    assert by_name["全家第一店"]["store_id"] == "D1"
+    assert by_name["全家第二店"]["store_id"] == "D2"
+
+
+def test_family_store_oldpkey_canonical_even_without_cached_mapping(monkeypatch):
+    """--no-cache: the id map can neither recall nor persist, but
+    by-name directory resolution still canonicalizes a stocked store
+    queried by oldPKey."""
+    from adapters.family_mart_tw import stock as family_stock
+
+    monkeypatch.setattr(
+        family_stock.family_catalog, "search_stores",
+        lambda keyword, session=None: [{
+            "store_id": "022915", "name": "全家第一店",
+            "address": "高雄市鹽埕區大仁路59號",
+            "latitude": 22.625015, "longitude": 120.285308,
+            "chain": "family-mart-tw",
+        }],
+    )
+    monkeypatch.setattr(family_stock, "_recall_id_mapping", lambda _key: None)
+    store = store_stock("007122", 22.62477, 120.28468, session=FakeSession())
+    assert store is not None
+    assert store["store_id"] == "022915"
+
+
 def test_family_store_oldpkey_resolved_via_specific_query(monkeypatch):
     """Never-learned oldPKey, sold out: the specific OldPKeys query
     supplies store identity, the directory resolves pkeynew+coords,

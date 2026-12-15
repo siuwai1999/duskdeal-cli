@@ -120,7 +120,7 @@ def nearby_stock(
         stores = stores[:limit]
     if canonicalize_ids:
         for store in stores:
-            _apply_canonical_id(store)
+            _apply_canonical_id(store, session)
 
     if enrich:
         enrich_stores(stores, latitude, longitude, session=http)
@@ -179,33 +179,51 @@ def _recall_id_mapping(old_key) -> dict | None:
     return None
 
 
-def _apply_canonical_id(store: dict) -> None:
+def _apply_canonical_id(store: dict, session=None) -> None:
     """Rewrite a stock row's ``store_id`` to the directory pkeynew.
 
     The stock payload identifies stores by ``oldPKey``, but the
     emitted ``store_id`` is the directory id — canonical across
     search (far/zero hits carry only that), store, and nearby.
-    Rows whose pairing has not been learned yet keep the stock id
-    as fallback; it remains accepted as store input.
+    Resolution order: a remembered pairing, then (when a session
+    is given) the directory entry matching the store name —
+    learned on the spot, so canonicalization does not depend on
+    the on-disk id map surviving (e.g. ``--no-cache``).  Only when
+    the directory has no name match does the row keep the stock
+    id, which remains accepted as store input.
     """
     mapped = _recall_id_mapping(store.get("store_id"))
     if mapped and mapped.get("store_id"):
         store["store_id"] = mapped["store_id"]
+    elif session is not None:
+        hit = _remember_mapping_by_name(store, session)
+        if hit is not None and hit.get("store_id"):
+            store["store_id"] = hit["store_id"]
 
 
-def _remember_mapping_by_name(store: dict, session) -> None:
-    """Learn oldPKey->pkeynew for a stocked store via its directory name."""
+def _catalog_hit_by_name(store: dict, session) -> dict | None:
+    """Directory entry whose normalized name matches the store's."""
     name = store.get("name") or ""
     if not name:
-        return
+        return None
     try:
         hits = family_catalog.search_stores(name, session=session)
     except Exception:
-        return
+        return None
     for hit in hits or []:
         if normalize_name(hit.get("name") or "") == normalize_name(name):
-            _remember_id_mapping(store.get("store_id"), hit)
-            return
+            return hit
+    return None
+
+
+def _remember_mapping_by_name(store: dict, session) -> dict | None:
+    """Learn oldPKey->pkeynew for a stocked store via its directory
+    name; returns the directory hit (usable even when the learned
+    mapping itself cannot be persisted, e.g. ``--no-cache``)."""
+    hit = _catalog_hit_by_name(store, session)
+    if hit is not None:
+        _remember_id_mapping(store.get("store_id"), hit)
+    return hit
 
 
 def _catalog_hit_from_specific(old_key, latitude, longitude, session) -> dict | None:
@@ -294,10 +312,10 @@ def store_stock(
         if store["store_id"] == store_id:
             # Learn the directory mapping now, while the store has
             # stock, so a later sold-out query by this oldPKey can
-            # still resolve to a zero-stock store below.
-            if _recall_id_mapping(store_id) is None:
-                _remember_mapping_by_name(store, session)
-            _apply_canonical_id(store)
+            # still resolve to a zero-stock store below; this also
+            # canonicalizes the emitted id (by-name resolution
+            # applies even when the id map cannot persist).
+            _apply_canonical_id(store, session)
             enrich_stores([store], latitude, longitude, session=session)
             return store
 
